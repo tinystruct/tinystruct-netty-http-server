@@ -178,14 +178,32 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
         return manager.getSession(id, generated);
     }
 
+    /**
+     * Returns the session for this request. A client-supplied {@code JSESSIONID} is honored only
+     * if it is well formed and already exists on the server; otherwise a new server-generated
+     * identifier is used, so a client can never choose its own session id (session fixation).
+     */
     @Override
     public Session getSession() {
-        if (sessionId != null) {
-            return getSession(sessionId, true);
+        Session session = SessionManager.isValidSessionId(sessionId) ? manager.getSession(sessionId, false) : null;
+        if (session == null) {
+            sessionId = SessionManager.newSessionId();
+            session = manager.getSession(sessionId, true);
         }
+        return session;
+    }
 
-        sessionId = UUID.randomUUID().toString().replaceAll("-", "").toUpperCase();
-        return getSession(sessionId, true);
+    /**
+     * Replaces the current session id with a new one, keeping the session attributes. The
+     * request handler sends the new {@code JSESSIONID} cookie with the response. Call it on
+     * privilege change, for example after login.
+     */
+    @Override
+    public Session regenerateSession() {
+        Session current = getSession();
+        Session fresh = manager.regenerateSession(current.getId());
+        sessionId = fresh.getId();
+        return fresh;
     }
 
     @Override

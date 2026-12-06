@@ -35,10 +35,15 @@ import org.tinystruct.AbstractApplication;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.handler.HttpRequestHandler;
 import org.tinystruct.handler.HttpStaticFileHandler;
+import org.tinystruct.application.Container;
 import org.tinystruct.http.Reforward;
 import org.tinystruct.http.Request;
 import org.tinystruct.http.Response;
+import org.tinystruct.http.SSEPushManager;
 import org.tinystruct.http.Session;
+import org.tinystruct.http.SessionEvent;
+import org.tinystruct.http.SessionListener;
+import org.tinystruct.http.SessionManager;
 import org.tinystruct.system.annotation.Action;
 import org.tinystruct.system.annotation.Argument;
 
@@ -71,6 +76,7 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
     private int port = 8080;
     private int maxContentLength = MAX_CONTENT_LENGTH;
     private ChannelFuture future;
+    private SessionListener sessionListener;
 
     public NettyHttpServer() {
         if (Epoll.isAvailable()) {
@@ -211,6 +217,14 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
                 }
             }).option(ChannelOption.SO_BACKLOG, 1024).option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 1000).childOption(ChannelOption.SO_KEEPALIVE, false).childOption(ChannelOption.TCP_NODELAY, true);
 
+            // Drop the per-session application clones when a session ends.
+            this.sessionListener = event -> {
+                if (event.getType() == SessionEvent.Type.DESTROYED && event.getSession() != null) {
+                    Container.getInstance().removeContext(event.getSession().getId());
+                }
+            };
+            SessionManager.getInstance().addListener(this.sessionListener);
+
             // Bind and start to accept incoming connections.
             future = bootstrap.bind(port).sync();
             logger.info("Netty server (" + port + ") startup in " + (System.currentTimeMillis() - start) + " ms");
@@ -239,6 +253,14 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
                 logger.log(Level.WARNING, "Interrupted while closing channel", e);
                 Thread.currentThread().interrupt();
             }
+        }
+
+        // Long-lived SSE streams hold their own threads; close them with the server.
+        SSEPushManager.closeAllIfInitialized();
+
+        if (sessionListener != null) {
+            SessionManager.getInstance().removeListener(sessionListener);
+            sessionListener = null;
         }
 
         // Then shutdown event loops gracefully

@@ -16,6 +16,7 @@ import io.netty.util.CharsetUtil;
 import org.tinystruct.ApplicationContext;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.application.Context;
+import org.tinystruct.application.Variables;
 import org.tinystruct.data.component.Builder;
 import org.tinystruct.http.*;
 import org.tinystruct.http.Cookie;
@@ -61,6 +62,17 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest original) {
+        // Event-loop threads serve many connections, so request-scoped template variables must
+        // never survive a request (or be inherited from a previous one).
+        Variables.clear();
+        try {
+            handle(ctx, original);
+        } finally {
+            Variables.clear();
+        }
+    }
+
+    private void handle(ChannelHandlerContext ctx, FullHttpRequest original) {
         String origin = original.headers().get(HttpHeaderNames.ORIGIN);
         // Allow origins: prefer explicit setting, otherwise echo Origin or wildcard
         String allowOrigin = getAllowOrigin(origin);
@@ -184,7 +196,12 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             }
         }
 
-        String host = request.headers().get(Header.HOST).toString();
+        String host = String.valueOf(request.headers().get(Header.HOST));
+        // The Host header is client-controlled and ends up in generated links, so accept
+        // only a plain host[:port] value; anything else falls back to localhost.
+        if (!isValidHost(host)) {
+            host = "localhost";
+        }
         Object message;
         try {
             String lang = request.getParameter("lang");
@@ -228,7 +245,6 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             String query = request.query();
             if (query != null && query.length() > 1) {
                 Mode mode = Mode.fromName(request.method().name());
-                query = StringUtilities.htmlSpecialChars(query);
                 if (null == (message = ApplicationManager.call(query, context, mode))) {
                     message = "No response retrieved!";
                 } else if (message instanceof Response) {
@@ -244,13 +260,15 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                 message = ApplicationManager.call(this.configuration.getOrDefault("default.home.page", "say/Praise the Lord."), context, Action.Mode.HTTP_GET);
             }
         } catch (ApplicationException e) {
-            StackTraceElement[] trace = e.getStackTrace();
-            message = e.getMessage();
-            if (trace.length > 0 && null != e.getCause()) {
-                message = e.getCause().toString();
+            ResponseStatus status = ResponseStatus.valueOf(e.getStatus());
+            if (status == null) {
+                status = ResponseStatus.INTERNAL_SERVER_ERROR;
             }
-
-            response.setStatus(Objects.requireNonNull(ResponseStatus.valueOf(e.getStatus())));
+            if (status.code() >= 500) {
+                logger.log(Level.SEVERE, e.getMessage(), e);
+            }
+            message = clientMessage(e, status.code());
+            response.setStatus(status);
         }
 
         ByteBuf resp;
@@ -266,9 +284,12 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
         FullHttpResponse replacement = response.get().replace(resp);
         response = new ResponseBuilder(replacement, ctx);
+        // The cookie counts only if it carries the id the server is actually using. A
+        // client-supplied id that was rejected (malformed or unknown) or regenerated is replaced.
+        String sessionId = request.getSession().getId();
         boolean sessionCookieExists = false;
         for (Cookie cookie : request.cookies()) {
-            if (cookie.name().equalsIgnoreCase(JSESSIONID)) {
+            if (cookie.name().equalsIgnoreCase(JSESSIONID) && sessionId.equals(cookie.value())) {
                 sessionCookieExists = true;
                 break;
             }
@@ -276,9 +297,9 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
         if (!sessionCookieExists) {
             Cookie cookie = new CookieImpl(JSESSIONID);
-            if (host.contains(":"))
+            if (host.contains(":") && !host.startsWith("["))
                 cookie.setDomain(host.substring(0, host.indexOf(":")));
-            cookie.setValue(context.getId());
+            cookie.setValue(sessionId);
             cookie.setHttpOnly(true);
             cookie.setPath("/");
             cookie.setMaxAge(-1);
@@ -387,13 +408,10 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             return;
         }
 
-        // Sanitize query before passing to ApplicationManager (mirrors service() path)
-        final String sanitizedQuery = StringUtilities.htmlSpecialChars(query);
-
         try {
             // 1. Execute the action first — mirrors HttpServer.handleSSE ordering
             Mode mode = Mode.fromName(request.method().name());
-            Object call = ApplicationManager.call(sanitizedQuery, context, mode);
+            Object call = ApplicationManager.call(query, context, mode);
 
             String sessionId = context.getId();
             Object pmAttr = context.getAttribute("sse.push.manager");
@@ -445,7 +463,7 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                 ctx.writeAndFlush(fullResponse).addListener(ChannelFutureListener.CLOSE);
             }
         } catch (ApplicationException e) {
-            ByteBuf respBuf = copiedBuffer(e.getMessage(), CharsetUtil.UTF_8);
+            ByteBuf respBuf = copiedBuffer(clientMessage(e, 500), CharsetUtil.UTF_8);
             FullHttpResponse fullResponse = new DefaultFullHttpResponse(HTTP_1_1,
                     HttpResponseStatus.INTERNAL_SERVER_ERROR, respBuf);
             fullResponse.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json; charset=UTF-8");
@@ -484,6 +502,24 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             fullResponse.headers().set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN, allowOrigin);
         }
         ctx.writeAndFlush(fullResponse).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    /**
+     * Text sent to the client for an error. 4xx messages describe the client's mistake and are
+     * kept. 5xx messages can carry internal details (SQL, class names), so outside
+     * {@code system.environment=development} they are replaced with a generic text; the full
+     * error is still logged.
+     */
+    private String clientMessage(ApplicationException e, int status) {
+        String environment = configuration.getOrDefault("system.environment", "production");
+        if (status >= 500 && !"development".equalsIgnoreCase(environment)) {
+            return "Internal Server Error";
+        }
+        return e.getMessage() != null ? e.getMessage() : "Error in request processing";
+    }
+
+    static boolean isValidHost(String host) {
+        return host != null && host.matches("[A-Za-z0-9.\\-]+(:\\d{1,5})?|\\[[0-9A-Fa-f:.]+](:\\d{1,5})?");
     }
 
     @Override
