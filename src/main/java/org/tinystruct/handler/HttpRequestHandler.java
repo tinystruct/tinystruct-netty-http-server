@@ -243,6 +243,14 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             }
 
             String query = request.query();
+            // With clean URLs enabled, /user/42 routes like /?q=user/42 when no q is given.
+            if ((query == null || query.isEmpty())
+                    && "enabled".equalsIgnoreCase(this.configuration.get("default.url_rewrite"))) {
+                String path = new QueryStringDecoder(request.uri()).path();
+                if (path.length() > 1) {
+                    query = path.substring(1);
+                }
+            }
             if (query != null && query.length() > 1) {
                 Mode mode = Mode.fromName(request.method().name());
                 if (null == (message = ApplicationManager.call(query, context, mode))) {
