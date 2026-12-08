@@ -47,8 +47,11 @@ import org.tinystruct.http.SessionManager;
 import org.tinystruct.system.annotation.Action;
 import org.tinystruct.system.annotation.Argument;
 
+import org.tinystruct.system.util.ServerExecutorFactory;
+
 import java.io.File;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -73,6 +76,7 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
     private final EventLoopGroup bossgroup;
     private final EventLoopGroup workgroup;
     private final Logger logger = Logger.getLogger(NettyHttpServer.class.getName());
+    private ExecutorService asyncExecutor;
     private int port = 8080;
     private int maxContentLength = MAX_CONTENT_LENGTH;
     private ChannelFuture future;
@@ -109,7 +113,8 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             @Argument(key = "https.proxyHost", description = "Proxy host for https"),
             @Argument(key = "https.proxyPort", description = "Proxy port for https"),
             @Argument(key = "logging.enabled", description = "Enable Netty logging (default: false)"),
-            @Argument(key = "logging.level", description = "Netty logging level (TRACE, DEBUG, INFO, WARN, ERROR) (default: INFO)")
+            @Argument(key = "logging.level", description = "Netty logging level (TRACE, DEBUG, INFO, WARN, ERROR) (default: INFO)"),
+            @Argument(key = "server-virtual-threads", description = "Enable virtual threads for async actions (Java 21+, default: false)")
     }, example = "bin/dispatcher start --import org.tinystruct.system.NettyHttpServer --server-port 777", mode = Action.Mode.CLI)
     @Override
     public void start() throws ApplicationException {
@@ -144,6 +149,11 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             if (getContext().getAttribute("--logging.level") != null) {
                 getConfiguration().set("logging.level", getContext().getAttribute("--logging.level").toString());
             }
+
+            if (getContext().getAttribute("--server-virtual-threads") != null) {
+                getConfiguration().set(ServerExecutorFactory.VIRTUAL_THREADS_KEY,
+                        getContext().getAttribute("--server-virtual-threads").toString());
+            }
         }
 
         // Add shutdown hook BEFORE starting server
@@ -169,6 +179,20 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
         } catch (ApplicationException e) {
             logger.log(Level.SEVERE, e.getMessage(), e);
         }
+
+        // Synchronize settings overrides from configuration (e.g. CLI --server-virtual-threads or test Settings)
+        if (getConfiguration() != null) {
+            String vt = getConfiguration().get(ServerExecutorFactory.VIRTUAL_THREADS_KEY);
+            if (vt != null && !vt.trim().isEmpty()) {
+                settings.set(ServerExecutorFactory.VIRTUAL_THREADS_KEY, vt);
+            }
+            String maxThreads = getConfiguration().get("default.server.threads.max");
+            if (maxThreads != null && !maxThreads.trim().isEmpty()) {
+                settings.set("default.server.threads.max", maxThreads);
+            }
+        }
+        this.asyncExecutor = ServerExecutorFactory.createServerExecutor(
+                settings, 0, "tinystruct-netty-async-", false);
         // Add LoggingHandler only if logging is enabled in configuration
         final boolean loggingEnabled = Boolean.parseBoolean(settings.getOrDefault("logging.enabled", "false"));
         if (!loggingEnabled) {
@@ -213,7 +237,7 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
                     }
 
                     // Only files under server.static.dir (default: ./static) are served statically.
-                    p.addLast(new HttpServerCodec(), new HttpObjectAggregator(maxContentLength), new ChunkedWriteHandler(), new HttpStaticFileHandler(staticDir), new HttpRequestHandler(getConfiguration()));
+                    p.addLast(new HttpServerCodec(), new HttpObjectAggregator(maxContentLength), new ChunkedWriteHandler(), new HttpStaticFileHandler(staticDir), new HttpRequestHandler(getConfiguration(), asyncExecutor));
                 }
             }).option(ChannelOption.SO_BACKLOG, 1024).option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 1000).childOption(ChannelOption.SO_KEEPALIVE, false).childOption(ChannelOption.TCP_NODELAY, true);
 
@@ -229,9 +253,11 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             future = bootstrap.bind(port).sync();
             logger.info("Netty server (" + port + ") startup in " + (System.currentTimeMillis() - start) + " ms");
 
-            // Open the default browser
-            getContext().setAttribute("--url", "http://localhost:" + this.port);
-            ApplicationManager.call("open", getContext(), Action.Mode.CLI);
+            // Open the default browser unless default.server.open_browser=false, like HttpServer
+            if (Boolean.parseBoolean(settings.getOrDefault("default.server.open_browser", "true"))) {
+                getContext().setAttribute("--url", "http://localhost:" + this.port);
+                ApplicationManager.call("open", getContext(), Action.Mode.CLI);
+            }
 
             // Keep the server running
             logger.info("Server is running. Press Ctrl+C to stop.");
@@ -263,9 +289,11 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             sessionListener = null;
         }
 
-        // Then shutdown event loops gracefully
+        // Then shutdown event loops and async executor gracefully
         bossgroup.shutdownGracefully();
         workgroup.shutdownGracefully();
+        ServerExecutorFactory.shutdownQuietly(this.asyncExecutor, 5);
+        this.asyncExecutor = null;
     }
 
     private SslContext configureSsl(Configuration<String> settings) throws Exception {

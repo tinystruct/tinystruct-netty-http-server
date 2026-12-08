@@ -13,8 +13,10 @@ import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.http.multipart.DiskAttribute;
 import io.netty.handler.codec.http.multipart.DiskFileUpload;
 import io.netty.util.CharsetUtil;
+import io.netty.util.ReferenceCountUtil;
 import org.tinystruct.ApplicationContext;
 import org.tinystruct.ApplicationException;
+import org.tinystruct.application.ActionRegistry;
 import org.tinystruct.application.Context;
 import org.tinystruct.application.Variables;
 import org.tinystruct.data.component.Builder;
@@ -31,6 +33,8 @@ import org.tinystruct.system.annotation.Action.Mode;
 import org.tinystruct.system.util.StringUtilities;
 
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -55,9 +59,15 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
     private static final Logger logger = Logger.getLogger(HttpRequestHandler.class.getName());
     private final Configuration<String> configuration;
+    private final ExecutorService asyncExecutor;
 
     public HttpRequestHandler(Configuration<String> configuration) {
+        this(configuration, null);
+    }
+
+    public HttpRequestHandler(Configuration<String> configuration, ExecutorService asyncExecutor) {
         this.configuration = configuration;
+        this.asyncExecutor = asyncExecutor;
     }
 
     @Override
@@ -156,7 +166,7 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             sendErrorResponse(ctx, response, authStatus == ResponseStatus.UNAUTHORIZED ? "Invalid or expired token." : authStatus.toString(), allowOrigin);
             return;
         }
-        this.service(ctx, context, request, new ResponseBuilder(response, ctx), keepAlive);
+        this.service(ctx, context, original, request, new ResponseBuilder(response, ctx), keepAlive);
     }
 
     private String getAllowOrigin(String origin) {
@@ -187,7 +197,8 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         return null;
     }
 
-    private void service(final ChannelHandlerContext ctx, final Context context, final Request<FullHttpRequest, Object> request,
+    private void service(final ChannelHandlerContext ctx, final Context context, final FullHttpRequest rawReq,
+                         final Request<FullHttpRequest, Object> request,
                          ResponseBuilder response, boolean keepAlive) {
         String[] parameterNames = request.parameterNames();
         for (String parameter : parameterNames) {
@@ -251,9 +262,75 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                     query = path.substring(1);
                 }
             }
+            final String effectiveQuery;
+            final Mode effectiveMode;
             if (query != null && query.length() > 1) {
-                Mode mode = Mode.fromName(request.method().name());
-                if (null == (message = ApplicationManager.call(query, context, mode))) {
+                effectiveQuery = query;
+                effectiveMode = Mode.fromName(request.method().name());
+            } else {
+                effectiveQuery = this.configuration.getOrDefault("default.home.page", "say/Praise the Lord.");
+                effectiveMode = Action.Mode.HTTP_GET;
+            }
+
+            if (context.getAttribute("--help") != null) {
+                message = ApplicationManager.call(effectiveQuery, context, effectiveMode);
+            } else {
+                org.tinystruct.application.Action action = ActionRegistry.getInstance().getAction(effectiveQuery, effectiveMode);
+                if (action != null && action.isAsync() && this.asyncExecutor != null) {
+                    if (rawReq != null) {
+                        rawReq.retain();
+                    }
+                    final org.tinystruct.application.Action resolvedAction = action;
+                    final String resolvedHost = host;
+                    final ResponseBuilder respBuilder = response;
+                    try {
+                        this.asyncExecutor.execute(() -> {
+                            Variables.clear();
+                            try {
+                                Object asyncMessage;
+                                try {
+                                    asyncMessage = ApplicationManager.execute(resolvedAction, effectiveQuery, context, effectiveMode);
+                                    if (asyncMessage == null) {
+                                        asyncMessage = "No response retrieved!";
+                                    } else if (asyncMessage instanceof Response) {
+                                        if (ctx.channel() == null || ctx.channel().isActive()) {
+                                            ChannelFuture future = ctx.writeAndFlush(((Response) asyncMessage).get());
+                                            if (!keepAlive) {
+                                                future.addListener(ChannelFutureListener.CLOSE);
+                                            }
+                                        }
+                                        return;
+                                    }
+                                } catch (ApplicationException e) {
+                                    asyncMessage = handleActionException(e, respBuilder);
+                                }
+                                writeFinalResponse(ctx, request, respBuilder, asyncMessage, resolvedHost, keepAlive);
+                            } catch (Throwable t) {
+                                logger.log(Level.SEVERE, "Unhandled error in async action: " + effectiveQuery, t);
+                                if (ctx.channel() == null || ctx.channel().isActive()) {
+                                    respBuilder.setStatus(ResponseStatus.INTERNAL_SERVER_ERROR);
+                                    writeFinalResponse(ctx, request, respBuilder, "Internal Server Error", resolvedHost, false);
+                                }
+                            } finally {
+                                if (rawReq != null) {
+                                    ReferenceCountUtil.safeRelease(rawReq);
+                                }
+                                Variables.clear();
+                            }
+                        });
+                    } catch (RejectedExecutionException e) {
+                        if (rawReq != null) {
+                            ReferenceCountUtil.safeRelease(rawReq);
+                        }
+                        logger.log(Level.WARNING, "Async executor saturated, rejecting request: " + effectiveQuery, e);
+                        response.setStatus(ResponseStatus.SERVICE_UNAVAILABLE);
+                        writeFinalResponse(ctx, request, response, "Service Unavailable", host, false);
+                    }
+                    return;
+                }
+
+                message = ApplicationManager.execute(action, effectiveQuery, context, effectiveMode);
+                if (message == null && query != null && query.length() > 1) {
                     message = "No response retrieved!";
                 } else if (message instanceof Response) {
                     // Write the response.
@@ -264,19 +341,30 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                     }
                     return;
                 }
-            } else {
-                message = ApplicationManager.call(this.configuration.getOrDefault("default.home.page", "say/Praise the Lord."), context, Action.Mode.HTTP_GET);
             }
         } catch (ApplicationException e) {
-            ResponseStatus status = ResponseStatus.valueOf(e.getStatus());
-            if (status == null) {
-                status = ResponseStatus.INTERNAL_SERVER_ERROR;
-            }
-            if (status.code() >= 500) {
-                logger.log(Level.SEVERE, e.getMessage(), e);
-            }
-            message = clientMessage(e, status.code());
-            response.setStatus(status);
+            message = handleActionException(e, response);
+        }
+
+        writeFinalResponse(ctx, request, response, message, host, keepAlive);
+    }
+
+    private Object handleActionException(ApplicationException e, ResponseBuilder response) {
+        ResponseStatus status = ResponseStatus.valueOf(e.getStatus());
+        if (status == null) {
+            status = ResponseStatus.INTERNAL_SERVER_ERROR;
+        }
+        if (status.code() >= 500) {
+            logger.log(Level.SEVERE, e.getMessage(), e);
+        }
+        response.setStatus(status);
+        return clientMessage(e, status.code());
+    }
+
+    private void writeFinalResponse(ChannelHandlerContext ctx, Request<FullHttpRequest, Object> request,
+                                    ResponseBuilder response, Object message, String host, boolean keepAlive) {
+        if (ctx.channel() != null && !ctx.channel().isActive()) {
+            return;
         }
 
         ByteBuf resp;
@@ -284,7 +372,7 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             if (message instanceof byte[]) {
                 resp = copiedBuffer((byte[]) message);
             } else {
-                resp = copiedBuffer(message.toString(), CharsetUtil.UTF_8);
+                resp = copiedBuffer(String.valueOf(message), CharsetUtil.UTF_8);
             }
         } catch (Exception e) {
             resp = copiedBuffer(e.getMessage(), CharsetUtil.UTF_8);
