@@ -16,7 +16,9 @@
         </license>
     </licenses>
     <scm>
-        <url>https://github.com/tinystruct/tinystruct</url>
+        <url>https://github.com/tinystruct/tinystruct-netty-http-server</url>
+        <connection>scm:git:https://github.com/tinystruct/tinystruct-netty-http-server.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/tinystruct/tinystruct-netty-http-server.git</developerConnection>
     </scm>
     <developers>
         <developer>
