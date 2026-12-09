@@ -41,3 +41,4 @@ build/
 _
 /target/
 /lib/
+.jdk-upgrade-declined
