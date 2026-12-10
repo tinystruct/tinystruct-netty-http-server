@@ -33,8 +33,9 @@ import io.netty.handler.ssl.OpenSsl;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslProvider;
-import io.netty.handler.ssl.util.SelfSignedCertificate;
 import io.netty.handler.stream.ChunkedWriteHandler;
+import io.netty.pkitesting.CertificateBuilder;
+import io.netty.pkitesting.X509Bundle;
 import org.tinystruct.AbstractApplication;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.handler.HttpRequestHandler;
@@ -435,10 +436,14 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             // Fall back to self-signed certificate
             logger.warning("Using self-signed certificate. " +
                     "Configure ssl.certificate.path and ssl.key.path for production.");
-            SelfSignedCertificate ssc = new SelfSignedCertificate();
+            X509Bundle ssc = new CertificateBuilder()
+                    .subject("CN=localhost")
+                    .addSanDnsName("localhost")
+                    .setIsCertificateAuthority(true)
+                    .buildSelfSigned();
             builder = SslContextBuilder.forServer(
-                    ssc.certificate(),
-                    ssc.privateKey()
+                    ssc.getKeyPair().getPrivate(),
+                    ssc.getCertificatePath()
             );
         }
 

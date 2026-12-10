@@ -12,7 +12,8 @@ import io.netty.handler.codec.http.HttpRequestDecoder;
 import io.netty.handler.logging.LoggingHandler;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
-import io.netty.handler.ssl.util.SelfSignedCertificate;
+import io.netty.pkitesting.CertificateBuilder;
+import io.netty.pkitesting.X509Bundle;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.handler.HttpProxyHandler;
 import org.tinystruct.system.annotation.Action;
@@ -65,8 +66,12 @@ public class HttpProxyServer extends ProxyServer implements Bootstrap {
             // Configure SSL.
             final SslContext sslCtx;
             if (this.remotePort == 443) {
-                SelfSignedCertificate ssc = new SelfSignedCertificate();
-                sslCtx = SslContextBuilder.forServer(ssc.certificate(), ssc.privateKey()).build();
+                X509Bundle ssc = new CertificateBuilder()
+                        .subject("CN=localhost")
+                        .addSanDnsName("localhost")
+                        .setIsCertificateAuthority(true)
+                        .buildSelfSigned();
+                sslCtx = SslContextBuilder.forServer(ssc.getKeyPair().getPrivate(), ssc.getCertificatePath()).build();
             } else {
                 sslCtx = null;
             }
