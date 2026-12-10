@@ -15,6 +15,9 @@ import org.tinystruct.system.annotation.Action;
 
 import java.net.Socket;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -112,25 +115,43 @@ public class NettyHttpServerAsyncTest {
         int concurrency = 16;
         int delayMs = 200;
         ExecutorService clients = Executors.newFixedThreadPool(concurrency);
+        // One shared client: HTTPHandler builds a new HttpClient per request, and on a cold
+        // JVM that setup alone takes seconds for 16 parallel calls, which would hide what
+        // this test measures (server-side parallelism of async actions).
+        HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
         try {
-            List<Callable<URLResponse>> tasks = new ArrayList<>();
+            // Warm-up round so class loading, JIT and connection setup are not timed.
+            List<Callable<HttpResponse<String>>> warmUp = new ArrayList<>();
             for (int i = 0; i < concurrency; i++) {
-                tasks.add(() -> get("/delay/" + delayMs));
+                warmUp.add(() -> send(client, "/delay/0"));
+            }
+            for (Future<HttpResponse<String>> f : clients.invokeAll(warmUp)) {
+                assertEquals(200, f.get(5, TimeUnit.SECONDS).statusCode());
+            }
+
+            List<Callable<HttpResponse<String>>> tasks = new ArrayList<>();
+            for (int i = 0; i < concurrency; i++) {
+                tasks.add(() -> send(client, "/delay/" + delayMs));
             }
             long startNanos = System.nanoTime();
-            List<Future<URLResponse>> futures = clients.invokeAll(tasks);
+            List<Future<HttpResponse<String>>> futures = clients.invokeAll(tasks);
             long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
-            for (Future<URLResponse> f : futures) {
-                URLResponse r = f.get(5, TimeUnit.SECONDS);
-                assertEquals(200, r.getStatusCode());
-                assertEquals(String.valueOf(delayMs), r.getBody());
+            for (Future<HttpResponse<String>> f : futures) {
+                HttpResponse<String> r = f.get(5, TimeUnit.SECONDS);
+                assertEquals(200, r.statusCode());
+                assertEquals(String.valueOf(delayMs), r.body());
             }
             assertTrue(elapsedMs < concurrency * delayMs / 2,
                     "16 concurrent 200ms async requests should run in parallel, took " + elapsedMs + " ms");
         } finally {
             clients.shutdownNow();
         }
+    }
+
+    private HttpResponse<String> send(HttpClient client, String path) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(BASE_URL + path)).GET().build();
+        return client.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
     private URLResponse get(String path) throws Exception {
