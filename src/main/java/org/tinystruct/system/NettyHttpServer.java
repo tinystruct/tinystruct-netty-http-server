@@ -16,19 +16,23 @@
 package org.tinystruct.system;
 
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.channel.*;
 import io.netty.channel.epoll.Epoll;
-import io.netty.channel.epoll.EpollEventLoopGroup;
+import io.netty.channel.epoll.EpollChannelOption;
+import io.netty.channel.epoll.EpollIoHandler;
 import io.netty.channel.epoll.EpollServerSocketChannel;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.logging.LogLevel;
 import io.netty.handler.logging.LoggingHandler;
+import io.netty.handler.ssl.OpenSsl;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslProvider;
 import io.netty.handler.ssl.util.SelfSignedCertificate;
 import io.netty.handler.stream.ChunkedWriteHandler;
 import org.tinystruct.AbstractApplication;
@@ -50,7 +54,11 @@ import org.tinystruct.system.annotation.Argument;
 import org.tinystruct.system.util.ServerExecutorFactory;
 
 import java.io.File;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -73,22 +81,36 @@ import java.util.logging.Logger;
 public class NettyHttpServer extends AbstractApplication implements Bootstrap {
     private static final boolean SSL = System.getProperty("ssl") != null;
     private static final int MAX_CONTENT_LENGTH = 64 * 1024 * 1024; // 64 MB
+    private static final int SO_BACKLOG = 8192;
+    private static final String[] TLS_PROTOCOLS = {"TLSv1.3", "TLSv1.2"};
+    private static final List<String> TLS_CIPHERS = Arrays.asList(
+            "TLS_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+    );
+    private static final long SSL_SESSION_CACHE_SIZE = 1_048_576L;
+    private final int cores = Runtime.getRuntime().availableProcessors();
+    private final boolean useEpoll = Epoll.isAvailable();
     private final EventLoopGroup bossgroup;
     private final EventLoopGroup workgroup;
     private final Logger logger = Logger.getLogger(NettyHttpServer.class.getName());
     private ExecutorService asyncExecutor;
     private int port = 8080;
+    private int sslPort = -1;
     private int maxContentLength = MAX_CONTENT_LENGTH;
     private ChannelFuture future;
+    private final List<Channel> serverChannels = new CopyOnWriteArrayList<>();
     private SessionListener sessionListener;
 
     public NettyHttpServer() {
-        if (Epoll.isAvailable()) {
-            this.bossgroup = new EpollEventLoopGroup(1);
-            this.workgroup = new EpollEventLoopGroup();
+        if (useEpoll) {
+            // Single unified group: each worker thread accepts and processes its own connections
+            this.workgroup = new MultiThreadIoEventLoopGroup(cores, EpollIoHandler.newFactory());
+            this.bossgroup = this.workgroup;
         } else {
-            this.bossgroup = new NioEventLoopGroup(1);
-            this.workgroup = new NioEventLoopGroup();
+            // Fallback for non-Linux environments (no SO_REUSEPORT)
+            this.bossgroup = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+            this.workgroup = new MultiThreadIoEventLoopGroup(cores, NioIoHandler.newFactory());
         }
     }
 
@@ -107,6 +129,9 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
 
     @Action(value = "start", description = "Start up the netty-based http server.", options = {
             @Argument(key = "server-port", description = "Server port"),
+            @Argument(key = "ssl-port", description = "HTTPS server port for dual-port HTTP + HTTPS in one JVM"),
+            @Argument(key = "ssl-cert", description = "Path to PEM certificate chain file"),
+            @Argument(key = "ssl-key", description = "Path to PEM private key file"),
             @Argument(key = "max-content-length", description = "Max content length"),
             @Argument(key = "http.proxyHost", description = "Proxy host for http"),
             @Argument(key = "http.proxyPort", description = "Proxy port for http"),
@@ -121,10 +146,25 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
         if (this.getConfiguration().get("server.port") != null && !this.getConfiguration().get("server.port").trim().isEmpty()) {
             port = Integer.parseInt(this.getConfiguration().get("server.port"));
         }
+        if (this.getConfiguration().get("server.ssl.port") != null && !this.getConfiguration().get("server.ssl.port").trim().isEmpty()) {
+            sslPort = Integer.parseInt(this.getConfiguration().get("server.ssl.port").trim());
+        }
 
         if (getContext() != null) {
             if (getContext().getAttribute("--server-port") != null && !getContext().getAttribute("--server-port").toString().trim().isEmpty()) {
                 this.port = Integer.parseInt(getContext().getAttribute("--server-port").toString());
+            }
+
+            if (getContext().getAttribute("--ssl-port") != null && !getContext().getAttribute("--ssl-port").toString().trim().isEmpty()) {
+                this.sslPort = Integer.parseInt(getContext().getAttribute("--ssl-port").toString().trim());
+            }
+
+            if (getContext().getAttribute("--ssl-cert") != null && !getContext().getAttribute("--ssl-cert").toString().trim().isEmpty()) {
+                getConfiguration().set("ssl.certificate.path", getContext().getAttribute("--ssl-cert").toString().trim());
+            }
+
+            if (getContext().getAttribute("--ssl-key") != null && !getContext().getAttribute("--ssl-key").toString().trim().isEmpty()) {
+                getConfiguration().set("ssl.key.path", getContext().getAttribute("--ssl-key").toString().trim());
             }
 
             if (getContext().getAttribute("--max-content-length") != null && !getContext().getAttribute("--max-content-length").toString().trim().isEmpty()) {
@@ -190,56 +230,53 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             if (maxThreads != null && !maxThreads.trim().isEmpty()) {
                 settings.set("default.server.threads.max", maxThreads);
             }
+            String certPath = getConfiguration().get("ssl.certificate.path");
+            if (certPath != null && !certPath.trim().isEmpty()) {
+                settings.set("ssl.certificate.path", certPath);
+            }
+            String keyPath = getConfiguration().get("ssl.key.path");
+            if (keyPath != null && !keyPath.trim().isEmpty()) {
+                settings.set("ssl.key.path", keyPath);
+            }
+            String staticEnabled = getConfiguration().get("server.static.enabled");
+            if (staticEnabled != null && !staticEnabled.trim().isEmpty()) {
+                settings.set("server.static.enabled", staticEnabled);
+            }
         }
         this.asyncExecutor = ServerExecutorFactory.createServerExecutor(
                 settings, 0, "tinystruct-netty-async-", false);
         // Add LoggingHandler only if logging is enabled in configuration
         final boolean loggingEnabled = Boolean.parseBoolean(settings.getOrDefault("logging.enabled", "false"));
-        if (!loggingEnabled) {
+        LogLevel parsedLogLevel = LogLevel.INFO;
+        if (loggingEnabled) {
+            String logLevelStr = settings.getOrDefault("logging.level", "INFO");
+            try {
+                parsedLogLevel = LogLevel.valueOf(logLevelStr);
+            } catch (IllegalArgumentException e) {
+                logger.warning("Invalid log level: " + logLevelStr + ", using INFO");
+            }
+        } else {
             logger.info("Netty channel logging is disabled. Set logging.enabled=true to enable.");
         }
+        final LogLevel logLevel = parsedLogLevel;
         long start = System.currentTimeMillis();
         try {
-            // Configure SSL.
-            final SslContext sslCtx;
-            if (SSL) {
-                sslCtx = configureSsl(settings);
-            } else {
-                sslCtx = null;
-            }
+            final boolean dualPortTls = this.sslPort > 0;
+            final SslContext sslCtx = (dualPortTls || SSL) ? configureSsl(settings) : null;
 
             final int maxContentLength = this.maxContentLength;
-            String staticDirConfig = settings.get("server.static.dirs");
-            if (staticDirConfig == null || staticDirConfig.trim().isEmpty()) {
-                staticDirConfig = settings.getOrDefault("server.static.dir", HttpStaticFileHandler.DEFAULT_STATIC_DIR);
-            }
-            final String staticDir = staticDirConfig;
-            ServerBootstrap bootstrap = new ServerBootstrap().group(bossgroup, workgroup).channel(Epoll.isAvailable() ? EpollServerSocketChannel.class : NioServerSocketChannel.class).childHandler(new ChannelInitializer<SocketChannel>() {
-                @Override
-                public void initChannel(SocketChannel ch) {
-                    ChannelPipeline p = ch.pipeline();
-                    if (sslCtx != null) {
-                        p.addLast(sslCtx.newHandler(ch.alloc()));
-                    }
-
-                    // Add LoggingHandler only if logging is enabled in configuration
-                    if (loggingEnabled) {
-                        // Get log level from configuration or default to INFO
-                        String logLevelStr = settings.getOrDefault("logging.level", "INFO");
-                        LogLevel logLevel;
-                        try {
-                            logLevel = LogLevel.valueOf(logLevelStr);
-                        } catch (IllegalArgumentException e) {
-                            logger.warning("Invalid log level: " + logLevelStr + ", using INFO");
-                            logLevel = LogLevel.INFO;
-                        }
-                        p.addLast(new LoggingHandler(logLevel));
-                    }
-
-                    // Only files under server.static.dir (default: ./static) are served statically.
-                    p.addLast(new HttpServerCodec(), new HttpObjectAggregator(maxContentLength), new ChunkedWriteHandler(), new HttpStaticFileHandler(staticDir), new HttpRequestHandler(getConfiguration(), asyncExecutor));
+            final boolean staticEnabled = Boolean.parseBoolean(settings.getOrDefault("server.static.enabled", "true"));
+            final HttpStaticFileHandler sharedStaticHandler;
+            if (staticEnabled) {
+                String staticDirConfig = settings.get("server.static.dirs");
+                if (staticDirConfig == null || staticDirConfig.trim().isEmpty()) {
+                    staticDirConfig = settings.getOrDefault("server.static.dir", HttpStaticFileHandler.DEFAULT_STATIC_DIR);
                 }
-            }).option(ChannelOption.SO_BACKLOG, 1024).option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 1000).childOption(ChannelOption.SO_KEEPALIVE, false).childOption(ChannelOption.TCP_NODELAY, true);
+                List<Path> staticBaseDirs = HttpStaticFileHandler.resolveBaseDirs(staticDirConfig);
+                sharedStaticHandler = new HttpStaticFileHandler(staticBaseDirs);
+            } else {
+                sharedStaticHandler = null;
+            }
 
             // Drop the per-session application clones when a session ends.
             this.sessionListener = event -> {
@@ -249,9 +286,26 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             };
             SessionManager.getInstance().addListener(this.sessionListener);
 
-            // Bind and start to accept incoming connections.
-            future = bootstrap.bind(port).sync();
-            logger.info("Netty server (" + port + ") startup in " + (System.currentTimeMillis() - start) + " ms");
+            // Bind primary port (plain HTTP in dual-port mode, or HTTPS in legacy -Dssl mode).
+            final SslContext primarySslCtx = dualPortTls ? null : sslCtx;
+            final HttpRequestHandler primaryHandler = new HttpRequestHandler(getConfiguration(), asyncExecutor, primarySslCtx != null);
+            ServerBootstrap primaryBootstrap = createBootstrap(primarySslCtx, loggingEnabled, logLevel, maxContentLength, sharedStaticHandler, primaryHandler);
+            int primaryListeners = bindPort(primaryBootstrap, port);
+
+            // In dual-port mode, bind HTTPS on sslPort sharing the exact same event loop group and allocator.
+            int tlsListeners = 0;
+            if (dualPortTls && sslCtx != null) {
+                final HttpRequestHandler tlsHandler = new HttpRequestHandler(getConfiguration(), asyncExecutor, true);
+                ServerBootstrap tlsBootstrap = createBootstrap(sslCtx, loggingEnabled, logLevel, maxContentLength, sharedStaticHandler, tlsHandler);
+                tlsListeners = bindPort(tlsBootstrap, sslPort);
+            }
+
+            if (dualPortTls) {
+                logger.info("Netty server (HTTP " + port + " [" + primaryListeners + "], HTTPS " + sslPort + " [" + tlsListeners + "]) startup in " + (System.currentTimeMillis() - start) + " ms");
+            } else {
+                logger.info("Netty server (" + port + ", " + primaryListeners + " listener" + (primaryListeners > 1 ? "s" : "")
+                        + ") startup in " + (System.currentTimeMillis() - start) + " ms");
+            }
 
             // Open the default browser unless default.server.open_browser=false, like HttpServer
             if (Boolean.parseBoolean(settings.getOrDefault("default.server.open_browser", "true"))) {
@@ -265,21 +319,89 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             // Wait until the server socket is closed.
             future.channel().closeFuture().sync();
         } catch (Exception e) {
+            closeServerChannels();
+            if (sessionListener != null) {
+                SessionManager.getInstance().removeListener(sessionListener);
+                sessionListener = null;
+            }
             throw new ApplicationException(e.getMessage(), e.getCause());
         }
     }
 
-    @Override
-    public void stop() {
-        // Close the channel first
-        if (future != null && future.channel().isOpen()) {
-            try {
-                future.channel().close().sync();
-            } catch (InterruptedException e) {
-                logger.log(Level.WARNING, "Interrupted while closing channel", e);
-                Thread.currentThread().interrupt();
+    private ServerBootstrap createBootstrap(SslContext sslCtx, boolean loggingEnabled, LogLevel logLevel,
+                                            int maxContentLength, HttpStaticFileHandler sharedStaticHandler,
+                                            HttpRequestHandler requestHandler) {
+        ServerBootstrap bootstrap = new ServerBootstrap()
+                .group(bossgroup, workgroup)
+                .channel(useEpoll ? EpollServerSocketChannel.class : NioServerSocketChannel.class)
+                .childHandler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    public void initChannel(SocketChannel ch) {
+                        ChannelPipeline p = ch.pipeline();
+                        if (sslCtx != null) {
+                            p.addLast(sslCtx.newHandler(ch.alloc()));
+                        }
+                        if (loggingEnabled) {
+                            p.addLast(new LoggingHandler(logLevel));
+                        }
+                        p.addLast(new HttpServerCodec(), new HttpObjectAggregator(maxContentLength));
+                        if (sharedStaticHandler != null) {
+                            p.addLast(new ChunkedWriteHandler(), sharedStaticHandler);
+                        }
+                        p.addLast(requestHandler);
+                    }
+                    // The kernel caps SO_BACKLOG at net.core.somaxconn.
+                })
+                .option(ChannelOption.SO_BACKLOG, SO_BACKLOG)
+                .option(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
+                .childOption(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
+                .childOption(ChannelOption.TCP_NODELAY, true)
+                .childOption(ChannelOption.SO_KEEPALIVE, true);
+        if (useEpoll) {
+            bootstrap.option(EpollChannelOption.SO_REUSEPORT, true);
+        }
+        return bootstrap;
+    }
+
+    private int bindPort(ServerBootstrap bootstrap, int bindPort) throws InterruptedException {
+        // With SO_REUSEPORT, bind once per event loop: each bind registers a listening socket on
+        // the next loop, and the kernel spreads new connections over all of them.
+        // Skip multi-bind for ephemeral port 0 so we don't open multiple distinct random ports.
+        int listeners = (useEpoll && bindPort != 0) ? cores : 1;
+        for (int i = 0; i < listeners; i++) {
+            ChannelFuture bound = bootstrap.bind(bindPort).sync();
+            serverChannels.add(bound.channel());
+            if (future == null) {
+                future = bound;
             }
         }
+        return listeners;
+    }
+
+    private void closeServerChannels() {
+        boolean interrupted = false;
+        for (Channel channel : serverChannels) {
+            if (channel.isOpen()) {
+                if (interrupted) {
+                    channel.close();
+                } else {
+                    try {
+                        channel.close().sync();
+                    } catch (InterruptedException e) {
+                        logger.log(Level.WARNING, "Interrupted while closing channel", e);
+                        interrupted = true;
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        }
+        serverChannels.clear();
+    }
+
+    @Override
+    public void stop() {
+        // Close the listening channels first
+        closeServerChannels();
 
         // Long-lived SSE streams hold their own threads; close them with the server.
         SSEPushManager.closeAllIfInitialized();
@@ -290,36 +412,50 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
         }
 
         // Then shutdown event loops and async executor gracefully
-        bossgroup.shutdownGracefully();
+        if (bossgroup != workgroup) {
+            bossgroup.shutdownGracefully();
+        }
         workgroup.shutdownGracefully();
         ServerExecutorFactory.shutdownQuietly(this.asyncExecutor, 5);
         this.asyncExecutor = null;
     }
 
     private SslContext configureSsl(Configuration<String> settings) throws Exception {
-        if (!SSL) {
-            return null;
-        }
-
         String certPath = settings.get("ssl.certificate.path");
         String keyPath = settings.get("ssl.key.path");
 
-        if (!certPath.isEmpty() && !keyPath.isEmpty()) {
+        SslContextBuilder builder;
+        if (certPath != null && !certPath.isEmpty() && keyPath != null && !keyPath.isEmpty()) {
             // Use provided certificate
-            return SslContextBuilder.forServer(
+            builder = SslContextBuilder.forServer(
                     new File(certPath),
                     new File(keyPath)
-            ).build();
+            );
         } else {
             // Fall back to self-signed certificate
             logger.warning("Using self-signed certificate. " +
                     "Configure ssl.certificate.path and ssl.key.path for production.");
             SelfSignedCertificate ssc = new SelfSignedCertificate();
-            return SslContextBuilder.forServer(
+            builder = SslContextBuilder.forServer(
                     ssc.certificate(),
                     ssc.privateKey()
-            ).build();
+            );
         }
+
+        SslProvider provider = OpenSsl.isAvailable() ? SslProvider.OPENSSL : SslProvider.JDK;
+        if (provider == SslProvider.OPENSSL) {
+            logger.info("Using native OpenSSL/BoringSSL provider for TLS.");
+        } else {
+            logger.warning("Native OpenSSL/BoringSSL unavailable, falling back to JDK SSL provider: "
+                    + OpenSsl.unavailabilityCause());
+        }
+
+        return builder
+                .sslProvider(provider)
+                .protocols(TLS_PROTOCOLS)
+                .ciphers(TLS_CIPHERS)
+                .sessionCacheSize(SSL_SESSION_CACHE_SIZE)
+                .build();
     }
 
     @Action(value = "error", description = "Error page")

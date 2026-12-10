@@ -25,6 +25,7 @@ public class HttpRequestHandlerCORSTest {
         ctx = mock(ChannelHandlerContext.class);
         io.netty.channel.ChannelFuture mockFuture = mock(io.netty.channel.ChannelFuture.class);
         when(ctx.writeAndFlush(any())).thenReturn(mockFuture);
+        when(ctx.write(any())).thenReturn(mockFuture);
     }
 
     @Test

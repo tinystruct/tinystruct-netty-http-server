@@ -4,6 +4,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.DefaultHttpContent;
 import io.netty.handler.codec.http.FullHttpResponse;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import org.tinystruct.ApplicationException;
@@ -11,39 +12,41 @@ import org.tinystruct.ApplicationException;
 public class ResponseBuilder extends ResponseWrapper<FullHttpResponse, FullHttpResponse> {
     private ResponseStatus status;
     private Version version;
-    private final Headers headers = new Headers();
+    private Headers headers;
     private final ChannelHandlerContext ctx; // Netty context for immediate flush
 
     public ResponseBuilder(FullHttpResponse response, ChannelHandlerContext ctx) {
         super(response);
         this.ctx = ctx;
-        HttpHeaders headers = response.headers();
-        Object[] names = headers.names().toArray();
-        for (Object o : names) {
-            String name = o.toString();
-            this.headers.add(Header.value0f(name).set(headers.get(name)));
-        }
         this.status = ResponseStatus.valueOf(response.status().code());
     }
 
     public void setContentType(String contentType) {
-        this.response.headers().add(Header.CONTENT_TYPE.name(), contentType);
+        this.response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+        if (this.headers != null) {
+            this.headers.add(Header.CONTENT_TYPE.set(contentType));
+        }
     }
 
     @Override
     public void addHeader(String header, Object value) {
         if (!this.response.headers().contains(header)) {
-            this.headers.add(new Header(header).set(value));
+            if (this.headers != null) {
+                this.headers.add(new Header(header).set(value));
+            }
             if (value instanceof Integer) {
                 this.response.headers().addInt(header, (Integer) value);
-            } else
+            } else {
                 this.response.headers().add(header, value);
+            }
         } else {
-            if (this.response.headers().get(header) == null || !this.response.headers().get(header).equalsIgnoreCase(value.toString())) {
+            String existing = this.response.headers().get(header);
+            if (existing == null || !existing.equalsIgnoreCase(value.toString())) {
                 if (value instanceof Integer) {
                     this.response.headers().addInt(header, (Integer) value);
-                } else
+                } else {
                     this.response.headers().add(header, value);
+                }
             }
         }
     }
@@ -77,6 +80,13 @@ public class ResponseBuilder extends ResponseWrapper<FullHttpResponse, FullHttpR
 
     @Override
     public Headers headers() {
+        if (this.headers == null) {
+            this.headers = new Headers();
+            HttpHeaders nettyHeaders = this.response.headers();
+            for (String name : nettyHeaders.names()) {
+                this.headers.add(Header.value0f(name).set(nettyHeaders.get(name)));
+            }
+        }
         return this.headers;
     }
 

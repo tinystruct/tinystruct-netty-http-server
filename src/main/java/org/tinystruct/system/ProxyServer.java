@@ -1,9 +1,11 @@
 package org.tinystruct.system;
 
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.IoHandlerFactory;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.epoll.Epoll;
-import io.netty.channel.epoll.EpollEventLoopGroup;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.epoll.EpollIoHandler;
+import io.netty.channel.nio.NioIoHandler;
 import org.tinystruct.AbstractApplication;
 
 public abstract class ProxyServer extends AbstractApplication {
@@ -11,12 +13,9 @@ public abstract class ProxyServer extends AbstractApplication {
     protected final EventLoopGroup workgroup;
 
     public ProxyServer() {
-        if (Epoll.isAvailable()) {
-            this.bossgroup = new EpollEventLoopGroup(1);
-            this.workgroup = new EpollEventLoopGroup();
-        } else {
-            this.bossgroup = new NioEventLoopGroup(1);
-            this.workgroup = new NioEventLoopGroup();
-        }
+        // Netty 4.2: one event loop group type, with the transport chosen by its IoHandler.
+        IoHandlerFactory ioHandlerFactory = Epoll.isAvailable() ? EpollIoHandler.newFactory() : NioIoHandler.newFactory();
+        this.bossgroup = new MultiThreadIoEventLoopGroup(1, ioHandlerFactory);
+        this.workgroup = new MultiThreadIoEventLoopGroup(ioHandlerFactory);
     }
 }

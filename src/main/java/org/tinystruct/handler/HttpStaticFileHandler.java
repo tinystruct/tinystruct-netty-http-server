@@ -88,13 +88,14 @@ import static io.netty.handler.codec.http.HttpVersion.HTTP_1_1;
  *
  * </pre>
  */
+@ChannelHandler.Sharable
 public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
 
     public static final String HTTP_DATE_FORMAT = "EEE, dd MMM yyyy HH:mm:ss zzz";
     public static final String HTTP_DATE_GMT_TIMEZONE = "GMT";
     public static final int HTTP_CACHE_SECONDS = 60;
     public static final String DEFAULT_STATIC_DIR = "static";
-    private FullHttpRequest request;
+    private static final Path WORK_DIR = Paths.get(SystemPropertyUtil.get("user.dir")).toAbsolutePath().normalize();
     private static final Logger logger = Logger.getLogger(HttpStaticFileHandler.class.getName());
 
     /**
@@ -115,16 +116,19 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
         this.baseDirs = resolveBaseDirs(staticDirs);
     }
 
-    private static List<Path> resolveBaseDirs(String staticDirs) {
-        Path workDir = Paths.get(SystemPropertyUtil.get("user.dir")).toAbsolutePath().normalize();
+    public HttpStaticFileHandler(List<Path> baseDirs) {
+        this.baseDirs = baseDirs != null ? baseDirs : Collections.emptyList();
+    }
+
+    public static List<Path> resolveBaseDirs(String staticDirs) {
         String dirStr = (staticDirs == null || staticDirs.trim().isEmpty()) ? DEFAULT_STATIC_DIR : staticDirs.trim();
         String[] dirs = dirStr.split("[,;]");
         List<Path> list = new ArrayList<>(dirs.length);
         for (String dir : dirs) {
             dir = dir.trim();
             if (dir.isEmpty()) continue;
-            Path base = workDir.resolve(dir).toAbsolutePath().normalize();
-            if (workDir.startsWith(base)) {
+            Path base = WORK_DIR.resolve(dir).toAbsolutePath().normalize();
+            if (WORK_DIR.startsWith(base)) {
                 if (!staticDirWarned) {
                     staticDirWarned = true;
                     logger.warning("server.static.dir must be a sub-directory of the working directory; static file serving is disabled for: " + dir);
@@ -155,7 +159,8 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
         }
 
         for (Path baseDir : baseDirs) {
-            for (Path root : new Path[]{baseDir, Paths.get(System.getProperty("user.dir")).toAbsolutePath().normalize()}) {
+            for (int r = 0; r < 2; r++) {
+                Path root = (r == 0) ? baseDir : WORK_DIR;
                 Path requested;
                 try {
                     requested = root.resolve(relative).normalize();
@@ -199,11 +204,18 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
         if (decoded.indexOf('\0') >= 0) {
             return true;
         }
-        String relative = decoded.startsWith("/") ? decoded.substring(1) : decoded;
-        relative = relative.replace('\\', '/');
-        for (String segment : relative.split("/")) {
-            if (segment.equals("..") || segment.equals(".")) {
-                return true;
+        int len = decoded.length();
+        int segStart = (decoded.charAt(0) == '/' || decoded.charAt(0) == '\\') ? 1 : 0;
+        for (int i = segStart; i <= len; i++) {
+            if (i == len || decoded.charAt(i) == '/' || decoded.charAt(i) == '\\') {
+                int segLen = i - segStart;
+                if (segLen == 1 && decoded.charAt(segStart) == '.') {
+                    return true;
+                }
+                if (segLen == 2 && decoded.charAt(segStart) == '.' && decoded.charAt(segStart + 1) == '.') {
+                    return true;
+                }
+                segStart = i + 1;
             }
         }
         return false;
@@ -212,12 +224,13 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
     private static boolean isProjectRootFile(String decoded) {
         if (decoded == null || decoded.isEmpty()) return false;
         String relative = decoded.startsWith("/") ? decoded.substring(1) : decoded;
-        relative = relative.replace('\\', '/');
+        if (relative.indexOf('\\') >= 0) {
+            relative = relative.replace('\\', '/');
+        }
         if (relative.isEmpty() || relative.indexOf(':') >= 0 || relative.indexOf('\0') >= 0) return false;
-        Path workDir = Paths.get(SystemPropertyUtil.get("user.dir")).toAbsolutePath().normalize();
         try {
-            Path candidate = workDir.resolve(relative).normalize();
-            if (candidate.startsWith(workDir) && !candidate.equals(workDir)) {
+            Path candidate = WORK_DIR.resolve(relative).normalize();
+            if (candidate.startsWith(WORK_DIR) && !candidate.equals(WORK_DIR)) {
                 return Files.isRegularFile(candidate);
             }
         } catch (InvalidPathException ignored) {
@@ -294,7 +307,6 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
 
     @Override
     public void channelRead0(ChannelHandlerContext ctx, FullHttpRequest request) throws Exception {
-        this.request = request;
         if (!request.decoderResult().isSuccess()) {
             request.retain();
             ctx.fireChannelRead(request);
@@ -307,14 +319,19 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
             return;
         }
 
-        // QueryStringDecoder strips the query string and percent-decodes the path ('+' is kept as-is).
+        // Fast-path plain URIs without query strings or percent-encoding to avoid allocating QueryStringDecoder.
+        final String rawUri = request.uri();
         final String uriPath;
-        try {
-            uriPath = new QueryStringDecoder(request.uri()).path();
-        } catch (IllegalArgumentException e) {
-            request.retain();
-            ctx.fireChannelRead(request);
-            return;
+        if (rawUri != null && rawUri.indexOf('?') < 0 && rawUri.indexOf('%') < 0) {
+            uriPath = rawUri;
+        } else {
+            try {
+                uriPath = new QueryStringDecoder(rawUri).path();
+            } catch (IllegalArgumentException e) {
+                request.retain();
+                ctx.fireChannelRead(request);
+                return;
+            }
         }
 
         if (uriPath == null || uriPath.isEmpty() || uriPath.equals("/")) {
@@ -341,11 +358,11 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
                         response.headers().set(HttpHeaderNames.CONTENT_TYPE, "image/x-icon");
                         response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, buf.readableBytes());
 
-                        sendAndCleanupConnection(ctx, response);
+                        sendAndCleanupConnection(ctx, request, response);
                         return;
                     }
                 } catch (Exception e) {
-                    sendError(ctx, INTERNAL_SERVER_ERROR);
+                    sendError(ctx, request, INTERNAL_SERVER_ERROR);
                     return;
                 }
             }
@@ -354,7 +371,7 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
         // Reject path traversal, illegal characters, and hidden files with 403 Forbidden
         if (isForbiddenPath(uriPath)) {
             logger.warning("Rejected forbidden file access attempt: " + uriPath);
-            sendError(ctx, HttpResponseStatus.FORBIDDEN);
+            sendError(ctx, request, HttpResponseStatus.FORBIDDEN);
             return;
         }
 
@@ -363,7 +380,7 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
             // Forbid any direct download of files that exist in the project root directory
             if (isProjectRootFile(uriPath)) {
                 logger.warning("Rejected attempt to download project root file: " + uriPath);
-                sendError(ctx, HttpResponseStatus.FORBIDDEN);
+                sendError(ctx, request, HttpResponseStatus.FORBIDDEN);
                 return;
             }
 
@@ -385,7 +402,7 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
             long ifModifiedSinceDateSeconds = ifModifiedSinceDate.getTime() / 1000;
             long fileLastModifiedSeconds = file.lastModified() / 1000;
             if (ifModifiedSinceDateSeconds == fileLastModifiedSeconds) {
-                this.sendNotModified(ctx);
+                this.sendNotModified(ctx, request);
                 return;
             }
         }
@@ -426,7 +443,7 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
                 lastContentFuture = sendFileFuture;
             }
         } catch (FileNotFoundException ignore) {
-            this.sendError(ctx, NOT_FOUND);
+            this.sendError(ctx, request, NOT_FOUND);
             return;
         }
 
@@ -455,18 +472,25 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
 
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+        // Resets and broken pipes are the client going away: log quietly and close, since
+        // there is nobody left to send an error page to.
+        if (cause instanceof java.io.IOException) {
+            logger.log(Level.FINE, "Connection closed by peer: " + cause.getMessage());
+            ctx.close();
+            return;
+        }
         logger.log(Level.SEVERE, "Exception caught!", cause);
         if (ctx.channel().isActive()) {
-            sendError(ctx, INTERNAL_SERVER_ERROR);
+            sendError(ctx, null, INTERNAL_SERVER_ERROR);
         }
     }
 
-    private void sendError(ChannelHandlerContext ctx, HttpResponseStatus status) {
+    private void sendError(ChannelHandlerContext ctx, FullHttpRequest request, HttpResponseStatus status) {
         FullHttpResponse response = new DefaultFullHttpResponse(
                 HTTP_1_1, status, Unpooled.copiedBuffer("Failure: " + status + "\r\n", CharsetUtil.UTF_8));
         response.headers().set(HttpHeaderNames.CONTENT_TYPE, "text/plain; charset=UTF-8");
 
-        this.sendAndCleanupConnection(ctx, response);
+        this.sendAndCleanupConnection(ctx, request, response);
     }
 
     /**
@@ -474,20 +498,19 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
      *
      * @param ctx Context
      */
-    private void sendNotModified(ChannelHandlerContext ctx) {
+    private void sendNotModified(ChannelHandlerContext ctx, FullHttpRequest request) {
         FullHttpResponse response = new DefaultFullHttpResponse(HTTP_1_1, NOT_MODIFIED, Unpooled.EMPTY_BUFFER);
         setDateHeader(response);
 
-        this.sendAndCleanupConnection(ctx, response);
+        this.sendAndCleanupConnection(ctx, request, response);
     }
 
     /**
      * If Keep-Alive is disabled, attaches "Connection: close" header to the response
      * and closes the connection after the response being sent.
      */
-    private void sendAndCleanupConnection(ChannelHandlerContext ctx, FullHttpResponse response) {
-        final FullHttpRequest request = this.request;
-        final boolean keepAlive = HttpUtil.isKeepAlive(request);
+    private void sendAndCleanupConnection(ChannelHandlerContext ctx, FullHttpRequest request, FullHttpResponse response) {
+        final boolean keepAlive = request != null && HttpUtil.isKeepAlive(request);
         HttpUtil.setContentLength(response, response.content().readableBytes());
         if (!keepAlive) {
             // We're going to close the connection as soon as the response is sent,

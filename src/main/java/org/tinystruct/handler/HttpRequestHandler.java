@@ -5,13 +5,17 @@ import io.jsonwebtoken.Jws;
 import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.MalformedJwtException;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.http.multipart.DiskAttribute;
 import io.netty.handler.codec.http.multipart.DiskFileUpload;
+import io.netty.util.AsciiString;
 import io.netty.util.CharsetUtil;
 import io.netty.util.ReferenceCountUtil;
 import org.tinystruct.ApplicationContext;
@@ -37,6 +41,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
 import static io.netty.buffer.Unpooled.copiedBuffer;
 import static io.netty.handler.codec.http.HttpResponseStatus.OK;
@@ -45,7 +50,17 @@ import static org.tinystruct.Application.LANGUAGE;
 import static org.tinystruct.http.Constants.*;
 import static org.tinystruct.http.Header.SET_COOKIE;
 
+@ChannelHandler.Sharable
 public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
+
+    private static final AsciiString ACCESS_CONTROL_EXPOSE_HEADERS = AsciiString.cached("Access-Control-Expose-Headers");
+    private static final AsciiString CONTENT_TYPE_HTML_UTF8 = AsciiString.cached("text/html; charset=UTF-8");
+    private static final AsciiString CONTENT_TYPE_TEXT_UTF8 = AsciiString.cached("text/plain; charset=UTF-8");
+    private static final AsciiString CONTENT_TYPE_JSON_UTF8 = AsciiString.cached("application/json; charset=UTF-8");
+    private static final AsciiString VARY_ORIGIN = AsciiString.cached("Origin");
+    private static final AsciiString TRUE_VALUE = AsciiString.cached("true");
+    private static final Pattern VALID_HOST_PATTERN =
+            Pattern.compile("[A-Za-z0-9.\\-]+(:\\d{1,5})?|\\[[0-9A-Fa-f:.]+](:\\d{1,5})?");
 
     static {
         DiskFileUpload.deleteOnExitTemporaryFile = true; // should delete file
@@ -60,14 +75,20 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
     private static final Logger logger = Logger.getLogger(HttpRequestHandler.class.getName());
     private final Configuration<String> configuration;
     private final ExecutorService asyncExecutor;
+    private final boolean tls;
 
     public HttpRequestHandler(Configuration<String> configuration) {
-        this(configuration, null);
+        this(configuration, null, false);
     }
 
     public HttpRequestHandler(Configuration<String> configuration, ExecutorService asyncExecutor) {
+        this(configuration, asyncExecutor, false);
+    }
+
+    public HttpRequestHandler(Configuration<String> configuration, ExecutorService asyncExecutor, boolean tls) {
         this.configuration = configuration;
         this.asyncExecutor = asyncExecutor;
+        this.tls = tls;
     }
 
     @Override
@@ -77,9 +98,31 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         Variables.clear();
         try {
             handle(ctx, original);
+        } catch (RuntimeException e) {
+            // Never leave the client waiting: answer 500 and close, as the connection state
+            // after a failure part-way through is unknown.
+            logger.log(Level.SEVERE, "Unhandled error processing " + original.method() + " " + original.uri(), e);
+            if (ctx.channel() != null && ctx.channel().isActive()) {
+                ByteBuf content = copiedBuffer("Internal Server Error", CharsetUtil.UTF_8);
+                FullHttpResponse error = new DefaultFullHttpResponse(HTTP_1_1, HttpResponseStatus.INTERNAL_SERVER_ERROR, content);
+                error.headers().set(HttpHeaderNames.CONTENT_TYPE, CONTENT_TYPE_TEXT_UTF8);
+                error.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
+                ctx.writeAndFlush(error).addListener(ChannelFutureListener.CLOSE);
+            }
         } finally {
             Variables.clear();
         }
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+        // Resets and broken pipes are the client going away, not a server fault.
+        if (cause instanceof java.io.IOException) {
+            logger.log(Level.FINE, "Connection closed by peer: " + cause.getMessage());
+        } else {
+            logger.log(Level.WARNING, "Channel error", cause);
+        }
+        ctx.close();
     }
 
     private void handle(ChannelHandlerContext ctx, FullHttpRequest original) {
@@ -92,17 +135,17 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         }
         // Make responses vary by Origin when echoing it
         if (origin != null) {
-            response.headers().set(HttpHeaderNames.VARY, "Origin");
+            response.headers().set(HttpHeaderNames.VARY, VARY_ORIGIN);
         }
 
         // Allow credentials if explicitly enabled in settings
         if ("true".equalsIgnoreCase(configuration.get("cors.allow.credentials"))) {
-            response.headers().set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+            response.headers().set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_CREDENTIALS, TRUE_VALUE);
         }
 
         // Expose specific response headers for clients to read (configure via cors.exposed.headers)
         String exposeHeaders = configuration.getOrDefault("cors.exposed.headers", "");
-        response.headers().set("Access-Control-Expose-Headers", exposeHeaders);
+        response.headers().set(ACCESS_CONTROL_EXPOSE_HEADERS, exposeHeaders);
 
         // Handle CORS preflight (OPTIONS) requests up-front: these have no body.
         if (original.method() == HttpMethod.OPTIONS) {
@@ -152,11 +195,13 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
         // Decide whether to close the connection or not.
         boolean keepAlive = HttpUtil.isKeepAlive(original);
-        boolean ssl = Boolean.parseBoolean(configuration.getOrDefault("ssl.enabled", "false"));
+        boolean ssl = this.tls || Boolean.parseBoolean(configuration.getOrDefault("ssl.enabled", "false"));
 
-        Request<FullHttpRequest, Object> request = new RequestBuilder(original, ssl);
+        RequestBuilder request = new RequestBuilder(original, ssl);
         Context context = new ApplicationContext();
-        context.setId(request.getSession().getId());
+        // Use the session id without creating the session. An action that calls
+        // request.getSession() creates it under this same id; other requests store nothing.
+        context.setId(request.sessionId());
 
         // Compute CORS headers FIRST — they must be present on every response,
         // including error responses returned before any further processing.
@@ -257,8 +302,10 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             // With clean URLs enabled, /user/42 routes like /?q=user/42 when no q is given.
             if ((query == null || query.isEmpty())
                     && "enabled".equalsIgnoreCase(this.configuration.get("default.url_rewrite"))) {
-                String path = new QueryStringDecoder(request.uri()).path();
-                if (path.length() > 1) {
+                String path = (request instanceof RequestBuilder)
+                        ? ((RequestBuilder) request).path()
+                        : new QueryStringDecoder(request.uri()).path();
+                if (path != null && path.length() > 1) {
                     query = path.substring(1);
                 }
             }
@@ -304,12 +351,12 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                                 } catch (ApplicationException e) {
                                     asyncMessage = handleActionException(e, respBuilder);
                                 }
-                                writeFinalResponse(ctx, request, respBuilder, asyncMessage, resolvedHost, keepAlive);
+                                writeFinalResponse(ctx, request, respBuilder, asyncMessage, resolvedHost, keepAlive, true);
                             } catch (Throwable t) {
                                 logger.log(Level.SEVERE, "Unhandled error in async action: " + effectiveQuery, t);
                                 if (ctx.channel() == null || ctx.channel().isActive()) {
                                     respBuilder.setStatus(ResponseStatus.INTERNAL_SERVER_ERROR);
-                                    writeFinalResponse(ctx, request, respBuilder, "Internal Server Error", resolvedHost, false);
+                                    writeFinalResponse(ctx, request, respBuilder, "Internal Server Error", resolvedHost, false, true);
                                 }
                             } finally {
                                 if (rawReq != null) {
@@ -324,7 +371,7 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                         }
                         logger.log(Level.WARNING, "Async executor saturated, rejecting request: " + effectiveQuery, e);
                         response.setStatus(ResponseStatus.SERVICE_UNAVAILABLE);
-                        writeFinalResponse(ctx, request, response, "Service Unavailable", host, false);
+                        writeFinalResponse(ctx, request, response, "Service Unavailable", host, false, false);
                     }
                     return;
                 }
@@ -333,8 +380,8 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                 if (message == null && query != null && query.length() > 1) {
                     message = "No response retrieved!";
                 } else if (message instanceof Response) {
-                    // Write the response.
-                    ChannelFuture future = ctx.writeAndFlush(((Response) message).get());
+                    // Write the response; channelReadComplete flushes it.
+                    ChannelFuture future = writeResponse(ctx, ((Response) message).get(), false);
                     // Close the connection after the write operation is done if necessary.
                     if (!keepAlive) {
                         future.addListener(ChannelFutureListener.CLOSE);
@@ -346,7 +393,7 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             message = handleActionException(e, response);
         }
 
-        writeFinalResponse(ctx, request, response, message, host, keepAlive);
+        writeFinalResponse(ctx, request, response, message, host, keepAlive, false);
     }
 
     private Object handleActionException(ApplicationException e, ResponseBuilder response) {
@@ -361,33 +408,47 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         return clientMessage(e, status.code());
     }
 
+    /**
+     * @param dispatched true when the action ran on the async executor; its response is flushed
+     *                   at once. Otherwise the response is batched and flushed by
+     *                   {@link #channelReadComplete}.
+     */
     private void writeFinalResponse(ChannelHandlerContext ctx, Request<FullHttpRequest, Object> request,
-                                    ResponseBuilder response, Object message, String host, boolean keepAlive) {
+                                    ResponseBuilder response, Object message, String host, boolean keepAlive,
+                                    boolean dispatched) {
         if (ctx.channel() != null && !ctx.channel().isActive()) {
             return;
         }
 
         ByteBuf resp;
+        ByteBufAllocator alloc = ctx.alloc();
         try {
             if (message instanceof byte[]) {
-                resp = copiedBuffer((byte[]) message);
+                byte[] bytes = (byte[]) message;
+                resp = alloc != null ? alloc.ioBuffer(bytes.length).writeBytes(bytes) : copiedBuffer(bytes);
             } else {
-                resp = copiedBuffer(String.valueOf(message), CharsetUtil.UTF_8);
+                String text = String.valueOf(message);
+                resp = alloc != null ? ByteBufUtil.writeUtf8(alloc, text) : copiedBuffer(text, CharsetUtil.UTF_8);
             }
         } catch (Exception e) {
-            resp = copiedBuffer(e.getMessage(), CharsetUtil.UTF_8);
+            String errText = e.getMessage() != null ? e.getMessage() : "";
+            resp = alloc != null ? ByteBufUtil.writeUtf8(alloc, errText) : copiedBuffer(errText, CharsetUtil.UTF_8);
         }
 
-        FullHttpResponse replacement = response.get().replace(resp);
-        response = new ResponseBuilder(replacement, ctx);
-        // The cookie counts only if it carries the id the server is actually using. A
-        // client-supplied id that was rejected (malformed or unknown) or regenerated is replaced.
-        String sessionId = request.getSession().getId();
-        boolean sessionCookieExists = false;
-        for (Cookie cookie : request.cookies()) {
-            if (cookie.name().equalsIgnoreCase(JSESSIONID) && sessionId.equals(cookie.value())) {
-                sessionCookieExists = true;
-                break;
+        FullHttpResponse finalResponse = response.get().replace(resp);
+        HttpHeaders outHeaders = finalResponse.headers();
+        // Send a session cookie only when the request has a session: one the client already holds,
+        // or one an action created. The cookie counts only if it carries the id the server is
+        // actually using; a client-supplied id that was rejected or regenerated is replaced.
+        boolean hasSession = !(request instanceof RequestBuilder) || ((RequestBuilder) request).hasSession();
+        String sessionId = hasSession ? request.getSession().getId() : null;
+        boolean sessionCookieExists = !hasSession;
+        if (hasSession) {
+            for (Cookie cookie : request.cookies()) {
+                if (cookie.name().equalsIgnoreCase(JSESSIONID) && sessionId.equals(cookie.value())) {
+                    sessionCookieExists = true;
+                    break;
+                }
             }
         }
 
@@ -400,11 +461,12 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             cookie.setPath("/");
             cookie.setMaxAge(-1);
 
-            response.addHeader(SET_COOKIE.name(), cookie);
+            outHeaders.add(HttpHeaderNames.SET_COOKIE, cookie.toString());
         }
 
-        if (!response.headers().contains(Header.CONTENT_TYPE))
-            response.setContentType("text/html; charset=UTF-8");
+        if (!outHeaders.contains(HttpHeaderNames.CONTENT_TYPE)) {
+            outHeaders.set(HttpHeaderNames.CONTENT_TYPE, CONTENT_TYPE_HTML_UTF8);
+        }
 
         switch (response.status()) {
             case TEMPORARY_REDIRECT:
@@ -413,14 +475,14 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                 keepAlive = false;
                 break;
             default:
-                response.addHeader(Header.CONTENT_LENGTH.name(), resp.readableBytes());
+                outHeaders.setInt(HttpHeaderNames.CONTENT_LENGTH, resp.readableBytes());
                 break;
         }
 
-        // Write the response.
-        ChannelFuture future = ctx.writeAndFlush(response.get());
+        // Write the response; channelReadComplete flushes it together with any others from this read.
+        ChannelFuture future = writeResponse(ctx, finalResponse, dispatched);
         // Close the connection after the write operation is done if necessary.
-        if (!keepAlive) {
+        if (!keepAlive && future != null) {
             future.addListener(ChannelFutureListener.CLOSE);
         }
     }
@@ -498,8 +560,8 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         if (query == null || query.trim().isEmpty()) {
             ByteBuf respBuf = copiedBuffer("Bad Request: missing query.", CharsetUtil.UTF_8);
             FullHttpResponse errResponse = new DefaultFullHttpResponse(HTTP_1_1, HttpResponseStatus.BAD_REQUEST, respBuf);
-            errResponse.headers().set(HttpHeaderNames.CONTENT_TYPE, "text/plain; charset=UTF-8");
-            errResponse.headers().set(HttpHeaderNames.CONTENT_LENGTH, respBuf.readableBytes());
+            errResponse.headers().set(HttpHeaderNames.CONTENT_TYPE, CONTENT_TYPE_TEXT_UTF8);
+            errResponse.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, respBuf.readableBytes());
             ctx.writeAndFlush(errResponse).addListener(ChannelFutureListener.CLOSE);
             return;
         }
@@ -552,8 +614,8 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                 // 5. Return the result as a normal JSON response for this specific request and close it
                 ByteBuf respBuf = copiedBuffer(String.valueOf(call), CharsetUtil.UTF_8);
                 FullHttpResponse fullResponse = response.get().replace(respBuf);
-                fullResponse.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json; charset=UTF-8");
-                fullResponse.headers().set(HttpHeaderNames.CONTENT_LENGTH, respBuf.readableBytes());
+                fullResponse.headers().set(HttpHeaderNames.CONTENT_TYPE, CONTENT_TYPE_JSON_UTF8);
+                fullResponse.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, respBuf.readableBytes());
 
                 // Ensure this specific request's connection is closed after flushing
                 ctx.writeAndFlush(fullResponse).addListener(ChannelFutureListener.CLOSE);
@@ -562,8 +624,8 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             ByteBuf respBuf = copiedBuffer(clientMessage(e, 500), CharsetUtil.UTF_8);
             FullHttpResponse fullResponse = new DefaultFullHttpResponse(HTTP_1_1,
                     HttpResponseStatus.INTERNAL_SERVER_ERROR, respBuf);
-            fullResponse.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json; charset=UTF-8");
-            fullResponse.headers().set(HttpHeaderNames.CONTENT_LENGTH, respBuf.readableBytes());
+            fullResponse.headers().set(HttpHeaderNames.CONTENT_TYPE, CONTENT_TYPE_JSON_UTF8);
+            fullResponse.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, respBuf.readableBytes());
             ctx.writeAndFlush(fullResponse).addListener(ChannelFutureListener.CLOSE);
             logger.log(Level.WARNING, "SSE Application Exception: " + e.getMessage(), e);
         }
@@ -590,8 +652,8 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                                    String allowOrigin) {
         ByteBuf content = copiedBuffer(message, CharsetUtil.UTF_8);
         FullHttpResponse fullResponse = response.replace(content);
-        fullResponse.headers().set(HttpHeaderNames.CONTENT_TYPE, "text/plain; charset=UTF-8");
-        fullResponse.headers().set(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
+        fullResponse.headers().set(HttpHeaderNames.CONTENT_TYPE, CONTENT_TYPE_TEXT_UTF8);
+        fullResponse.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
         // CORS header must be present even on error responses so the browser
         // can read the status code and body instead of reporting a CORS failure.
         if (allowOrigin != null && !allowOrigin.isEmpty()) {
@@ -615,7 +677,18 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
     }
 
     static boolean isValidHost(String host) {
-        return host != null && host.matches("[A-Za-z0-9.\\-]+(:\\d{1,5})?|\\[[0-9A-Fa-f:.]+](:\\d{1,5})?");
+        return host != null && VALID_HOST_PATTERN.matcher(host).matches();
+    }
+
+    /**
+     * Writes a response. A synchronous action answers inside channelRead, so the write is only
+     * queued and {@link #channelReadComplete} flushes once per read: responses to pipelined
+     * requests that arrived together leave in one syscall. An action dispatched to the async
+     * executor ({@code @Action(isAsync = true)}) finishes after that read, when no read-complete
+     * event is coming, so its response is flushed at once.
+     */
+    private static ChannelFuture writeResponse(ChannelHandlerContext ctx, Object msg, boolean dispatched) {
+        return dispatched ? ctx.writeAndFlush(msg) : ctx.write(msg);
     }
 
     @Override
