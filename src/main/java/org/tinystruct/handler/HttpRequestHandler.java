@@ -7,6 +7,7 @@ import io.jsonwebtoken.MalformedJwtException;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufUtil;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
@@ -16,6 +17,7 @@ import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.http.multipart.DiskAttribute;
 import io.netty.handler.codec.http.multipart.DiskFileUpload;
 import io.netty.util.AsciiString;
+import io.netty.util.AttributeKey;
 import io.netty.util.CharsetUtil;
 import io.netty.util.ReferenceCountUtil;
 import org.tinystruct.ApplicationContext;
@@ -34,21 +36,22 @@ import org.tinystruct.system.Configuration;
 import org.tinystruct.system.Language;
 import org.tinystruct.system.annotation.Action;
 import org.tinystruct.system.annotation.Action.Mode;
-import org.tinystruct.system.util.StringUtilities;
 
-import java.util.Objects;
+import java.io.InputStream;
+import java.util.ArrayDeque;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import java.util.regex.Pattern;
 
 import static io.netty.buffer.Unpooled.copiedBuffer;
 import static io.netty.handler.codec.http.HttpResponseStatus.OK;
 import static io.netty.handler.codec.http.HttpVersion.HTTP_1_1;
 import static org.tinystruct.Application.LANGUAGE;
 import static org.tinystruct.http.Constants.*;
-import static org.tinystruct.http.Header.SET_COOKIE;
 
 @ChannelHandler.Sharable
 public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
@@ -59,8 +62,8 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
     private static final AsciiString CONTENT_TYPE_JSON_UTF8 = AsciiString.cached("application/json; charset=UTF-8");
     private static final AsciiString VARY_ORIGIN = AsciiString.cached("Origin");
     private static final AsciiString TRUE_VALUE = AsciiString.cached("true");
-    private static final Pattern VALID_HOST_PATTERN =
-            Pattern.compile("[A-Za-z0-9.\\-]+(:\\d{1,5})?|\\[[0-9A-Fa-f:.]+](:\\d{1,5})?");
+    private static final AttributeKey<PendingResponses> PENDING =
+            AttributeKey.valueOf(HttpRequestHandler.class, "pendingResponses");
 
     static {
         DiskFileUpload.deleteOnExitTemporaryFile = true; // should delete file
@@ -93,6 +96,19 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest original) {
+        // HTTP/1.1 answers requests in order. While an earlier request on this connection is still
+        // waiting for its response (async or deferred action), later ones wait here instead of
+        // answering first. HttpContentEncoder pairs responses with requests in the same order.
+        PendingResponses pending = pendingOf(ctx);
+        if (pending != null && pending.inFlight) {
+            pending.queued.add(original.retain());
+            ctx.channel().config().setAutoRead(false); // stop reading until the backlog drains
+            return;
+        }
+        process(ctx, original);
+    }
+
+    private void process(ChannelHandlerContext ctx, FullHttpRequest original) {
         // Event-loop threads serve many connections, so request-scoped template variables must
         // never survive a request (or be inherited from a previous one).
         Variables.clear();
@@ -123,6 +139,91 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             logger.log(Level.WARNING, "Channel error", cause);
         }
         ctx.close();
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        PendingResponses pending = pendingOf(ctx);
+        if (pending != null) {
+            FullHttpRequest queued;
+            while ((queued = pending.queued.poll()) != null) {
+                ReferenceCountUtil.safeRelease(queued);
+            }
+        }
+        super.channelInactive(ctx);
+    }
+
+    /**
+     * Per-connection ordering state, created on the first async or deferred response. Only the
+     * channel's event loop touches it.
+     */
+    private static final class PendingResponses {
+        boolean inFlight;
+        final ArrayDeque<FullHttpRequest> queued = new ArrayDeque<>(4);
+    }
+
+    private static PendingResponses pendingOf(ChannelHandlerContext ctx) {
+        Channel channel = ctx.channel();
+        return channel != null ? channel.attr(PENDING).get() : null;
+    }
+
+    /**
+     * Marks the connection as waiting for a response that is written after this read. Must run on
+     * the event loop.
+     */
+    private static void markInFlight(ChannelHandlerContext ctx) {
+        Channel channel = ctx.channel();
+        if (channel == null) {
+            return;
+        }
+        PendingResponses pending = channel.attr(PENDING).get();
+        if (pending == null) {
+            pending = new PendingResponses();
+            channel.attr(PENDING).set(pending);
+        }
+        pending.inFlight = true;
+    }
+
+    /**
+     * Called on the event loop once the in-flight response has been written: answers the requests
+     * that arrived meanwhile, in order, and resumes reading when none is left.
+     */
+    private void resumeAfterInFlight(ChannelHandlerContext ctx) {
+        PendingResponses pending = pendingOf(ctx);
+        if (pending == null) {
+            return;
+        }
+        pending.inFlight = false;
+        boolean processed = false;
+        FullHttpRequest next;
+        while (!pending.inFlight && (next = pending.queued.poll()) != null) {
+            processed = true;
+            try {
+                process(ctx, next);
+            } finally {
+                ReferenceCountUtil.safeRelease(next);
+            }
+        }
+        if (processed) {
+            ctx.flush(); // no channelReadComplete follows, so flush what the drained requests wrote
+        }
+        if (!pending.inFlight && pending.queued.isEmpty() && ctx.channel().isActive()
+                && !ctx.channel().config().isAutoRead()) {
+            ctx.channel().config().setAutoRead(true);
+        }
+    }
+
+    private void resumeAfterInFlightLater(ChannelHandlerContext ctx) {
+        if (ctx.executor().inEventLoop()) {
+            resumeAfterInFlight(ctx);
+            return;
+        }
+        try {
+            ctx.executor().execute(() -> resumeAfterInFlight(ctx));
+        } catch (RejectedExecutionException e) {
+            // Event loop shutting down: the channel closes and channelInactive releases the backlog.
+            logger.log(Level.FINE, "Event loop rejected resume task", e);
+        }
     }
 
     private void handle(ChannelHandlerContext ctx, FullHttpRequest original) {
@@ -201,6 +302,9 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         Context context = new ApplicationContext();
         // Use the session id without creating the session. An action that calls
         // request.getSession() creates it under this same id; other requests store nothing.
+        // The id is also the key of this request's application clone (AbstractApplication.init),
+        // so it must be set even without a session: a null id would make every sessionless
+        // request share one clone and its per-request state (template name, output, ...).
         context.setId(request.sessionId());
 
         // Compute CORS headers FIRST — they must be present on every response,
@@ -243,16 +347,20 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
     }
 
     private void service(final ChannelHandlerContext ctx, final Context context, final FullHttpRequest rawReq,
-                         final Request<FullHttpRequest, Object> request,
+                         final Request<FullHttpRequest, InputStream> request,
                          ResponseBuilder response, boolean keepAlive) {
-        String[] parameterNames = request.parameterNames();
-        for (String parameter : parameterNames) {
-            if (parameter.startsWith("--")) {
-                context.setAttribute(parameter, request.getParameter(parameter));
+        if (!(request instanceof RequestBuilder) || ((RequestBuilder) request).hasParameters()) {
+            String[] parameterNames = request.parameterNames();
+            for (String parameter : parameterNames) {
+                if (parameter.startsWith("--")) {
+                    context.setAttribute(parameter, request.getParameter(parameter));
+                }
             }
         }
 
-        String host = String.valueOf(request.headers().get(Header.HOST));
+        String host = rawReq != null
+                ? rawReq.headers().get(HttpHeaderNames.HOST)
+                : String.valueOf(request.headers().get(Header.HOST));
         // The Host header is client-controlled and ends up in generated links, so accept
         // only a plain host[:port] value; anything else falls back to localhost.
         if (!isValidHost(host)) {
@@ -330,13 +438,22 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                     final org.tinystruct.application.Action resolvedAction = action;
                     final String resolvedHost = host;
                     final ResponseBuilder respBuilder = response;
+                    // Later requests on this connection wait until this response is written.
+                    markInFlight(ctx);
                     try {
                         this.asyncExecutor.execute(() -> {
                             Variables.clear();
+                            boolean deferred = false;
                             try {
                                 Object asyncMessage;
                                 try {
                                     asyncMessage = ApplicationManager.execute(resolvedAction, effectiveQuery, context, effectiveMode);
+                                    if (asyncMessage instanceof CompletionStage<?>) {
+                                        // finishDeferred writes the response and resumes the connection.
+                                        deferred = true;
+                                        handleDeferred(ctx, rawReq, request, respBuilder, (CompletionStage<?>) asyncMessage, resolvedHost, keepAlive, effectiveQuery);
+                                        return;
+                                    }
                                     if (asyncMessage == null) {
                                         asyncMessage = "No response retrieved!";
                                     } else if (asyncMessage instanceof Response) {
@@ -363,6 +480,10 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                                     ReferenceCountUtil.safeRelease(rawReq);
                                 }
                                 Variables.clear();
+                                if (!deferred) {
+                                    // Runs after the write queued above, so the order holds.
+                                    resumeAfterInFlightLater(ctx);
+                                }
                             }
                         });
                     } catch (RejectedExecutionException e) {
@@ -372,11 +493,17 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                         logger.log(Level.WARNING, "Async executor saturated, rejecting request: " + effectiveQuery, e);
                         response.setStatus(ResponseStatus.SERVICE_UNAVAILABLE);
                         writeFinalResponse(ctx, request, response, "Service Unavailable", host, false, false);
+                        resumeAfterInFlight(ctx);
                     }
                     return;
                 }
 
                 message = ApplicationManager.execute(action, effectiveQuery, context, effectiveMode);
+                if (message instanceof CompletionStage<?>) {
+                    markInFlight(ctx);
+                    handleDeferred(ctx, rawReq, request, response, (CompletionStage<?>) message, host, keepAlive, effectiveQuery);
+                    return;
+                }
                 if (message == null && query != null && query.length() > 1) {
                     message = "No response retrieved!";
                 } else if (message instanceof Response) {
@@ -396,6 +523,86 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         writeFinalResponse(ctx, request, response, message, host, keepAlive, false);
     }
 
+    /**
+     * Completes a request whose action returned a {@link CompletionStage} without blocking the
+     * Netty event loop or spawning a worker thread. When the stage completes on the channel's own
+     * event loop (for example via {@link ResponseBuilder#executor()}), the response is written
+     * directly in-thread with no cross-thread handoff.
+     * <p>
+     * Requests that arrive on the same connection meanwhile are answered after this one, in order.
+     * There is no timeout: a stage that never completes holds its connection, so actions should
+     * always complete the stage, exceptionally if need be.
+     */
+    private void handleDeferred(ChannelHandlerContext ctx, FullHttpRequest rawReq,
+                                Request<FullHttpRequest, InputStream> request,
+                                ResponseBuilder response, CompletionStage<?> stage, String host,
+                                boolean keepAlive, String query) {
+        // The request is released when channelRead0 (or the async task) returns, which is before
+        // the stage completes. Keep it alive so body(), rawBody() and stream() stay valid until
+        // the response is written.
+        if (rawReq != null) {
+            rawReq.retain();
+        }
+        stage.whenComplete((value, throwable) -> {
+            if (ctx.executor() != null && !ctx.executor().inEventLoop()) {
+                try {
+                    ctx.executor().execute(() -> finishDeferred(ctx, rawReq, request, response, value, throwable, host, keepAlive, query));
+                } catch (RejectedExecutionException e) {
+                    // Event loop shutting down; the connection is going away with it.
+                    ReferenceCountUtil.safeRelease(rawReq);
+                }
+            } else {
+                finishDeferred(ctx, rawReq, request, response, value, throwable, host, keepAlive, query);
+            }
+        });
+    }
+
+    private void finishDeferred(ChannelHandlerContext ctx, FullHttpRequest rawReq,
+                                Request<FullHttpRequest, InputStream> request,
+                                ResponseBuilder response, Object value, Throwable throwable,
+                                String host, boolean keepAlive, String query) {
+        try {
+            writeDeferred(ctx, request, response, value, throwable, host, keepAlive, query);
+        } finally {
+            if (rawReq != null) {
+                ReferenceCountUtil.safeRelease(rawReq);
+            }
+            resumeAfterInFlight(ctx);
+        }
+    }
+
+    private void writeDeferred(ChannelHandlerContext ctx, Request<FullHttpRequest, InputStream> request,
+                               ResponseBuilder response, Object value, Throwable throwable,
+                               String host, boolean keepAlive, String query) {
+        if (ctx.channel() != null && !ctx.channel().isActive()) {
+            return;
+        }
+        if (throwable != null) {
+            Throwable cause = throwable;
+            while ((cause instanceof CompletionException || cause instanceof ExecutionException) && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            if (cause instanceof ApplicationException) {
+                Object errMessage = handleActionException((ApplicationException) cause, response);
+                writeFinalResponse(ctx, request, response, errMessage, host, keepAlive, true);
+            } else {
+                logger.log(Level.SEVERE, "Unhandled error in deferred action: " + query, cause);
+                response.setStatus(ResponseStatus.INTERNAL_SERVER_ERROR);
+                writeFinalResponse(ctx, request, response, "Internal Server Error", host, false, true);
+            }
+            return;
+        }
+        if (value instanceof Response<?, ?>) {
+            ChannelFuture future = ctx.writeAndFlush(((Response<?, ?>) value).get());
+            if (!keepAlive && future != null) {
+                future.addListener(ChannelFutureListener.CLOSE);
+            }
+            return;
+        }
+        Object out = value != null ? value : "No response retrieved!";
+        writeFinalResponse(ctx, request, response, out, host, keepAlive, true);
+    }
+
     private Object handleActionException(ApplicationException e, ResponseBuilder response) {
         ResponseStatus status = ResponseStatus.valueOf(e.getStatus());
         if (status == null) {
@@ -413,7 +620,7 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
      *                   at once. Otherwise the response is batched and flushed by
      *                   {@link #channelReadComplete}.
      */
-    private void writeFinalResponse(ChannelHandlerContext ctx, Request<FullHttpRequest, Object> request,
+    private void writeFinalResponse(ChannelHandlerContext ctx, Request<FullHttpRequest, InputStream> request,
                                     ResponseBuilder response, Object message, String host, boolean keepAlive,
                                     boolean dispatched) {
         if (ctx.channel() != null && !ctx.channel().isActive()) {
@@ -487,9 +694,11 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         }
     }
 
-    private ResponseStatus authenticateRequest(Request<FullHttpRequest, Object> request, Context context) {
-        Object authorization;
-        if ((authorization = request.headers().get(Header.AUTHORIZATION)) != null) {
+    private ResponseStatus authenticateRequest(Request<FullHttpRequest, InputStream> request, Context context) {
+        Object authorization = (request instanceof RequestBuilder)
+                ? ((RequestBuilder) request).header(HttpHeaderNames.AUTHORIZATION)
+                : request.headers().get(Header.AUTHORIZATION);
+        if (authorization != null) {
             String authHeader = authorization.toString();
             if (authHeader != null && authHeader.startsWith("Bearer ")) {
                 String token = authHeader.substring(7);
@@ -545,14 +754,16 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         return ResponseStatus.OK; // Allow requests without a token
     }
 
-    private boolean isSSE(Request<FullHttpRequest, Object> request) {
-        Object acceptHeader = request.headers().get(Header.ACCEPT);
+    private boolean isSSE(Request<FullHttpRequest, InputStream> request) {
+        Object acceptHeader = (request instanceof RequestBuilder)
+                ? ((RequestBuilder) request).header(HttpHeaderNames.ACCEPT)
+                : request.headers().get(Header.ACCEPT);
         return acceptHeader != null && acceptHeader.toString().contains("text/event-stream");
     }
 
 
 
-    private void handleSSE(final ChannelHandlerContext ctx, final Request<FullHttpRequest, Object> request,
+    private void handleSSE(final ChannelHandlerContext ctx, final Request<FullHttpRequest, InputStream> request,
                            Response<FullHttpResponse, FullHttpResponse> response, final Context context) {
         String query = request.query();
 
@@ -677,7 +888,59 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
     }
 
     static boolean isValidHost(String host) {
-        return host != null && VALID_HOST_PATTERN.matcher(host).matches();
+        if (host == null) {
+            return false;
+        }
+        int len = host.length();
+        if (len == 0) {
+            return false;
+        }
+        int pos;
+        if (host.charAt(0) == '[') {
+            int close = host.indexOf(']', 1);
+            if (close <= 1) {
+                return false;
+            }
+            for (int i = 1; i < close; i++) {
+                char c = host.charAt(i);
+                boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!hex && c != ':' && c != '.') {
+                    return false;
+                }
+            }
+            pos = close + 1;
+        } else {
+            pos = 0;
+            while (pos < len) {
+                char c = host.charAt(pos);
+                boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9') || c == '.' || c == '-';
+                if (!ok) {
+                    break;
+                }
+                pos++;
+            }
+            if (pos == 0) {
+                return false;
+            }
+        }
+        if (pos == len) {
+            return true;
+        }
+        if (host.charAt(pos) != ':') {
+            return false;
+        }
+        int digits = len - (pos + 1);
+        if (digits < 1 || digits > 5) {
+            return false;
+        }
+        for (int i = pos + 1; i < len; i++) {
+            char c = host.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

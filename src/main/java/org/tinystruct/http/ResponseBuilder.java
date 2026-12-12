@@ -7,6 +7,7 @@ import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.util.concurrent.EventExecutor;
 import org.tinystruct.ApplicationException;
 
 public class ResponseBuilder extends ResponseWrapper<FullHttpResponse, FullHttpResponse> {
@@ -93,6 +94,16 @@ public class ResponseBuilder extends ResponseWrapper<FullHttpResponse, FullHttpR
     @Override
     public FullHttpResponse get() {
         return this.response;
+    }
+
+    /**
+     * Returns the Netty {@link EventExecutor} (event loop) bound to this response's channel, or
+     * {@code null} when no channel context is attached. Actions can schedule non-blocking delayed
+     * work on this executor and return a {@link java.util.concurrent.CompletionStage} to avoid
+     * blocking a thread or hopping across thread pools.
+     */
+    public EventExecutor executor() {
+        return this.ctx != null ? this.ctx.executor() : null;
     }
 
     @Override

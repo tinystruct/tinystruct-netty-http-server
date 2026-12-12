@@ -39,6 +39,7 @@ import io.netty.pkitesting.X509Bundle;
 import org.tinystruct.AbstractApplication;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.handler.HttpRequestHandler;
+import org.tinystruct.handler.HttpResponseCompressor;
 import org.tinystruct.handler.HttpStaticFileHandler;
 import org.tinystruct.application.Container;
 import org.tinystruct.http.Reforward;
@@ -61,6 +62,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -72,6 +74,12 @@ import java.util.logging.Logger;
  *   <li>server-port: The port to listen on (default: 8080)</li>
  *   <li>logging.enabled: Enable Netty channel logging (default: false)</li>
  *   <li>logging.level: Netty logging level (TRACE, DEBUG, INFO, WARN, ERROR) (default: INFO)</li>
+ *   <li>server.compression.enabled: gzip/deflate action responses when the client sends Accept-Encoding (default: false)</li>
+ *   <li>server.compression.level: zlib level, 1 (fastest) to 9 (smallest) (default: 6)</li>
+ *   <li>server.compression.min_length: smallest response body in bytes that is compressed (default: 1024)</li>
+ *   <li>server.compression.brotli.enabled: also offer br when brotli4j is on the classpath (default: true)</li>
+ *   <li>server.compression.brotli.quality: Brotli quality, 0 (fastest) to 11 (smallest) (default: 4)</li>
+ *   <li>server.compression.brotli.window: Brotli window, log2 of its size, 10 to 24 (default: 22)</li>
  * </ul>
  *
  * <p>Example usage:</p>
@@ -90,6 +98,12 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
     );
     private static final long SSL_SESSION_CACHE_SIZE = 1_048_576L;
+    static final String COMPRESSION_ENABLED_KEY = "server.compression.enabled";
+    static final String COMPRESSION_LEVEL_KEY = "server.compression.level";
+    static final String COMPRESSION_MIN_LENGTH_KEY = "server.compression.min_length";
+    static final String COMPRESSION_BROTLI_ENABLED_KEY = "server.compression.brotli.enabled";
+    static final String COMPRESSION_BROTLI_QUALITY_KEY = "server.compression.brotli.quality";
+    static final String COMPRESSION_BROTLI_WINDOW_KEY = "server.compression.brotli.window";
     private final int cores = Runtime.getRuntime().availableProcessors();
     private final boolean useEpoll = Epoll.isAvailable();
     private final EventLoopGroup bossgroup;
@@ -140,7 +154,8 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             @Argument(key = "https.proxyPort", description = "Proxy port for https"),
             @Argument(key = "logging.enabled", description = "Enable Netty logging (default: false)"),
             @Argument(key = "logging.level", description = "Netty logging level (TRACE, DEBUG, INFO, WARN, ERROR) (default: INFO)"),
-            @Argument(key = "server-virtual-threads", description = "Enable virtual threads for async actions (Java 21+, default: false)")
+            @Argument(key = "server-virtual-threads", description = "Enable virtual threads for async actions (Java 21+, default: false)"),
+            @Argument(key = "server-compression", description = "Compress responses (br when brotli4j is present, gzip, deflate) when the client accepts it (default: false)")
     }, example = "bin/dispatcher start --import org.tinystruct.system.NettyHttpServer --server-port 777", mode = Action.Mode.CLI)
     @Override
     public void start() throws ApplicationException {
@@ -195,6 +210,10 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
                 getConfiguration().set(ServerExecutorFactory.VIRTUAL_THREADS_KEY,
                         getContext().getAttribute("--server-virtual-threads").toString());
             }
+
+            if (getContext().getAttribute("--server-compression") != null) {
+                getConfiguration().set(COMPRESSION_ENABLED_KEY, getContext().getAttribute("--server-compression").toString());
+            }
         }
 
         // Add shutdown hook BEFORE starting server
@@ -243,6 +262,13 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             if (staticEnabled != null && !staticEnabled.trim().isEmpty()) {
                 settings.set("server.static.enabled", staticEnabled);
             }
+            for (String key : new String[]{COMPRESSION_ENABLED_KEY, COMPRESSION_LEVEL_KEY, COMPRESSION_MIN_LENGTH_KEY,
+                    COMPRESSION_BROTLI_ENABLED_KEY, COMPRESSION_BROTLI_QUALITY_KEY, COMPRESSION_BROTLI_WINDOW_KEY}) {
+                String value = getConfiguration().get(key);
+                if (value != null && !value.trim().isEmpty()) {
+                    settings.set(key, value.trim());
+                }
+            }
         }
         this.asyncExecutor = ServerExecutorFactory.createServerExecutor(
                 settings, 0, "tinystruct-netty-async-", false);
@@ -266,6 +292,7 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             final SslContext sslCtx = (dualPortTls || SSL) ? configureSsl(settings) : null;
 
             final int maxContentLength = this.maxContentLength;
+            final Supplier<HttpResponseCompressor> compression = compressorFactory(settings);
             final boolean staticEnabled = Boolean.parseBoolean(settings.getOrDefault("server.static.enabled", "true"));
             final HttpStaticFileHandler sharedStaticHandler;
             if (staticEnabled) {
@@ -290,14 +317,14 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
             // Bind primary port (plain HTTP in dual-port mode, or HTTPS in legacy -Dssl mode).
             final SslContext primarySslCtx = dualPortTls ? null : sslCtx;
             final HttpRequestHandler primaryHandler = new HttpRequestHandler(getConfiguration(), asyncExecutor, primarySslCtx != null);
-            ServerBootstrap primaryBootstrap = createBootstrap(primarySslCtx, loggingEnabled, logLevel, maxContentLength, sharedStaticHandler, primaryHandler);
+            ServerBootstrap primaryBootstrap = createBootstrap(primarySslCtx, loggingEnabled, logLevel, maxContentLength, compression, sharedStaticHandler, primaryHandler);
             int primaryListeners = bindPort(primaryBootstrap, port);
 
             // In dual-port mode, bind HTTPS on sslPort sharing the exact same event loop group and allocator.
             int tlsListeners = 0;
             if (dualPortTls && sslCtx != null) {
                 final HttpRequestHandler tlsHandler = new HttpRequestHandler(getConfiguration(), asyncExecutor, true);
-                ServerBootstrap tlsBootstrap = createBootstrap(sslCtx, loggingEnabled, logLevel, maxContentLength, sharedStaticHandler, tlsHandler);
+                ServerBootstrap tlsBootstrap = createBootstrap(sslCtx, loggingEnabled, logLevel, maxContentLength, compression, sharedStaticHandler, tlsHandler);
                 tlsListeners = bindPort(tlsBootstrap, sslPort);
             }
 
@@ -329,8 +356,55 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
         }
     }
 
+    /**
+     * Reads the {@code server.compression.*} settings and returns a factory for the per-channel
+     * {@link HttpResponseCompressor}, or {@code null} when compression is off. Invalid values fail
+     * here, at startup, rather than on the first connection.
+     */
+    static Supplier<HttpResponseCompressor> compressorFactory(Configuration<String> settings) {
+        if (!Boolean.parseBoolean(settings.getOrDefault(COMPRESSION_ENABLED_KEY, "false").trim())) {
+            return null;
+        }
+        int level = intSetting(settings, COMPRESSION_LEVEL_KEY, HttpResponseCompressor.DEFAULT_LEVEL);
+        int minLength = intSetting(settings, COMPRESSION_MIN_LENGTH_KEY, HttpResponseCompressor.DEFAULT_MIN_LENGTH);
+        boolean brotliWanted = Boolean.parseBoolean(settings.getOrDefault(COMPRESSION_BROTLI_ENABLED_KEY, "true").trim());
+        int brotliQuality = brotliWanted
+                ? intSetting(settings, COMPRESSION_BROTLI_QUALITY_KEY, HttpResponseCompressor.DEFAULT_BROTLI_QUALITY)
+                : HttpResponseCompressor.BROTLI_DISABLED;
+        int brotliWindow = intSetting(settings, COMPRESSION_BROTLI_WINDOW_KEY, HttpResponseCompressor.DEFAULT_BROTLI_WINDOW);
+        new HttpResponseCompressor(level, brotliQuality, brotliWindow, minLength); // validates the arguments
+
+        Logger log = Logger.getLogger(NettyHttpServer.class.getName());
+        String brotli;
+        if (!brotliWanted) {
+            brotli = "br off";
+        } else if (HttpResponseCompressor.isBrotliAvailable()) {
+            brotli = "br quality " + brotliQuality + " window " + brotliWindow;
+        } else {
+            brotli = "br unavailable";
+            log.info("Brotli is enabled but brotli4j is not on the classpath; add "
+                    + "com.aayushatharva.brotli4j:brotli4j to offer br. Serving gzip/deflate only.");
+        }
+        log.info("Response compression enabled (" + brotli + ", gzip/deflate level " + level
+                + ", min " + minLength + " bytes)");
+        return () -> new HttpResponseCompressor(level, brotliQuality, brotliWindow, minLength);
+    }
+
+    private static int intSetting(Configuration<String> settings, String key, int defaultValue) {
+        String value = settings.get(key);
+        if (value == null || value.trim().isEmpty()) {
+            return defaultValue;
+        }
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(key + " must be an integer: " + value, e);
+        }
+    }
+
     private ServerBootstrap createBootstrap(SslContext sslCtx, boolean loggingEnabled, LogLevel logLevel,
-                                            int maxContentLength, HttpStaticFileHandler sharedStaticHandler,
+                                            int maxContentLength, Supplier<HttpResponseCompressor> compression,
+                                            HttpStaticFileHandler sharedStaticHandler,
                                             HttpRequestHandler requestHandler) {
         ServerBootstrap bootstrap = new ServerBootstrap()
                 .group(bossgroup, workgroup)
@@ -345,7 +419,12 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
                         if (loggingEnabled) {
                             p.addLast(new LoggingHandler(logLevel));
                         }
-                        p.addLast(new HttpServerCodec(), new HttpObjectAggregator(maxContentLength));
+                        p.addLast(new HttpServerCodec());
+                        if (compression != null) {
+                            // Stateful, so one per channel: it pairs each response with its request's Accept-Encoding.
+                            p.addLast(compression.get());
+                        }
+                        p.addLast(new HttpObjectAggregator(maxContentLength));
                         if (sharedStaticHandler != null) {
                             p.addLast(new ChunkedWriteHandler(), sharedStaticHandler);
                         }

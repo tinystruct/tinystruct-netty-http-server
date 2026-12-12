@@ -64,6 +64,12 @@ Edit `src/main/resources/application.properties` (values can also be overridden 
 - system.directory: Working directory (defaults to user.dir)
 - logging.enabled: Enable Netty channel logging (true/false)
 - logging.level: TRACE, DEBUG, INFO, WARN, ERROR
+- server.compression.enabled: Compress action responses when the request's `Accept-Encoding` allows it (default false). Only text-like content types are compressed; streamed responses (static files, SSE) and responses that already set `Content-Encoding` are left alone.
+- server.compression.level: gzip/deflate level, 1 (fastest) to 9 (smallest) (default 6)
+- server.compression.min_length: Smallest response body in bytes that is compressed (default 1024)
+- server.compression.brotli.enabled: Also offer `br` when `com.aayushatharva.brotli4j:brotli4j` is on the classpath (default true; the module declares it optional, so add it to your application to use it)
+- server.compression.brotli.quality: Brotli quality, 0 (fastest) to 11 (smallest) (default 4)
+- server.compression.brotli.window: Brotli window as log2 of its size, 10 to 24 (default 22). A window no larger than your typical response is cheaper per response.
 - jwt.secret: Secret for JWT verification when Authorization: Bearer is provided
 - ssl.enabled: When true, `HttpRequestHandler` treats connections as secure for URL building
 
@@ -80,6 +86,7 @@ Netty HTTP server (`org.tinystruct.system.NettyHttpServer`):
 - --https.proxyHost <host>, --https.proxyPort <int>
 - --logging.enabled <true|false>
 - --logging.level <TRACE|DEBUG|INFO|WARN|ERROR>
+- --server-compression <true|false>: Same as `server.compression.enabled`
 
 HTTP proxy (`org.tinystruct.system.HttpProxyServer`):
 - --server-port <int>: Local listen port (default 81)

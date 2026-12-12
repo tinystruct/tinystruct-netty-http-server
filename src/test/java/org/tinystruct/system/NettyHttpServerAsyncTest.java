@@ -13,7 +13,10 @@ import org.tinystruct.net.URLResponse;
 import org.tinystruct.net.handlers.HTTPHandler;
 import org.tinystruct.system.annotation.Action;
 
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -149,6 +152,44 @@ public class NettyHttpServerAsyncTest {
         }
     }
 
+    @Test
+    public void testPipelinedResponsesKeepRequestOrderBehindAsyncAction() throws Exception {
+        try (Socket socket = new Socket("localhost", TEST_PORT)) {
+            socket.setSoTimeout(5000);
+            // A slow async request, then a synchronous one, written together on one connection.
+            String requests = "GET /delay/150 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                    + "GET /sync/ping HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            OutputStream out = socket.getOutputStream();
+            out.write(requests.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+
+            InputStream in = socket.getInputStream();
+            assertEquals("150", readBody(in), "the async response comes first");
+            assertEquals("pong", readBody(in), "the later sync response does not overtake it");
+        }
+    }
+
+    /** Reads one Content-Length framed HTTP/1.1 response and returns its body. */
+    private static String readBody(InputStream in) throws Exception {
+        StringBuilder head = new StringBuilder();
+        while (!head.toString().endsWith("\r\n\r\n")) {
+            int b = in.read();
+            if (b < 0) {
+                throw new IllegalStateException("connection closed in headers: " + head);
+            }
+            head.append((char) b);
+        }
+        int length = -1;
+        for (String line : head.toString().split("\r\n")) {
+            if (line.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:")) {
+                length = Integer.parseInt(line.substring(15).trim());
+            }
+        }
+        assertTrue(length >= 0, "response has Content-Length: " + head);
+        byte[] body = in.readNBytes(length);
+        return new String(body, StandardCharsets.UTF_8);
+    }
+
     private HttpResponse<String> send(HttpClient client, String path) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(BASE_URL + path)).GET().build();
         return client.send(request, HttpResponse.BodyHandlers.ofString());
@@ -179,6 +220,14 @@ public class NettyHttpServerAsyncTest {
             }
             String name = Thread.currentThread().getName();
             return name.isEmpty() ? "virtual-thread" : name;
+        }
+
+        @Action("sync/ping")
+        public String ping(Response<?, ?> response) {
+            if (response != null) {
+                response.addHeader(Header.CONTENT_TYPE.name(), "text/plain; charset=UTF-8");
+            }
+            return "pong";
         }
 
         @Action(value = "delay", isAsync = true)

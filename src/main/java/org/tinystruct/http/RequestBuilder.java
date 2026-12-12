@@ -1,6 +1,7 @@
 package org.tinystruct.http;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufInputStream;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaders;
@@ -12,6 +13,7 @@ import org.tinystruct.data.Attachment;
 import org.tinystruct.data.FileEntity;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.security.SecureRandom;
 import java.util.*;
 import java.util.logging.Level;
@@ -19,11 +21,11 @@ import java.util.logging.Logger;
 
 import static org.tinystruct.http.Constants.JSESSIONID;
 
-public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
+public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream> {
     private final SessionManager manager = SessionManager.getInstance();
-    private final Headers headers = new Headers();
+    private Headers headers;
     private final Cookie[] cookies;
-    private final HashMap<String, List<String>> params = new HashMap<>();
+    private HashMap<String, List<String>> params;
     private final boolean secure;
     private List<FileEntity> attachments;
     private String query;
@@ -41,6 +43,7 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
     private static final Logger logger = Logger.getLogger(RequestBuilder.class.getName());
     private static final Cookie[] EMPTY_COOKIES = new Cookie[0];
     private static final String[] EMPTY_STRINGS = new String[0];
+    private static final byte[] EMPTY_BYTES = new byte[0];
     private static final char[] HEX = "0123456789ABCDEF".toCharArray();
     // DRBG locks per instance, so one per thread never contends. The default on Linux (NativePRNG)
     // shares one JVM-wide lock across all instances, which a per-thread copy would not avoid.
@@ -58,10 +61,6 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
         this.uri = request.uri();
 
         ByteBuf content = request.content();
-        content.readableBytes();
-
-        HttpHeaders headers = request.headers();
-        headers.forEach(h -> this.headers.add(Header.value0f(h.getKey()).set(h.getValue())));
 
         Set<io.netty.handler.codec.http.cookie.Cookie> _cookies;
         String value = request.headers().get(HttpHeaderNames.COOKIE);
@@ -98,23 +97,30 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
         }
 
         if (content.isReadable()) {
-            String contentType = null;
-            Object originHeader;
-            if ((originHeader = this.headers.get(Header.CONTENT_TYPE)) != null && (contentType = originHeader.toString()).indexOf(';') != -1) {
-                contentType = contentType.substring(0, contentType.indexOf(';'));
+            String originHeader = request.headers().get(HttpHeaderNames.CONTENT_TYPE);
+            String contentType = originHeader;
+            if (contentType != null) {
+                int semi = contentType.indexOf(';');
+                if (semi != -1) {
+                    contentType = contentType.substring(0, semi);
+                }
             }
-            this.body = content.toString(CharsetUtil.UTF_8);
             // A body without Content-Type is legal (RFC 9110 §8.3); treat it as opaque text
             // instead of failing the request.
             if (contentType == null) {
                 contentType = "";
             }
-            switch (contentType.trim().toLowerCase(Locale.ROOT)) {
+            String normalizedContentType = contentType.trim().toLowerCase(Locale.ROOT);
+            // Skip eager UTF-8 decoding for raw binary payloads; body() decodes lazily if called.
+            if (!"application/octet-stream".equals(normalizedContentType)) {
+                this.body = content.toString(CharsetUtil.UTF_8);
+            }
+            switch (normalizedContentType) {
                 case "multipart/form-data":
                     String boundary = null;
                     int index;
-                    if ((index = originHeader.toString().lastIndexOf("boundary=")) != -1) {
-                        boundary = "--" + originHeader.toString().substring(index + 9);
+                    if (originHeader != null && (index = originHeader.lastIndexOf("boundary=")) != -1) {
+                        boundary = "--" + originHeader.substring(index + 9);
                         if (boundary.endsWith("\n")) {
                             //strip it off
                             boundary = boundary.substring(0, boundary.length() - 1);
@@ -154,6 +160,7 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
                 case "":
                 case "text/plain":
                 case "application/json":
+                case "application/octet-stream":
                     break;
                 case "application/x-www-form-urlencoded":
                 default:
@@ -205,7 +212,21 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
     }
 
     private void setParameter(String name, List<String> values) {
+        if (this.params == null) {
+            this.params = new HashMap<>(4);
+        }
         this.params.put(name, values);
+    }
+
+    public boolean hasParameters() {
+        return this.params != null && !this.params.isEmpty();
+    }
+
+    /**
+     * Direct O(1) lookup against Netty's {@link HttpHeaders} without materializing {@link Headers}.
+     */
+    public String header(CharSequence name) {
+        return this.request != null ? this.request.headers().get(name) : null;
     }
 
     public Session getSession(String id) {
@@ -322,7 +343,34 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
      */
     @Override
     public String body() {
+        if (this.body == null && this.request != null) {
+            ByteBuf content = this.request.content();
+            if (content != null && content.isReadable()) {
+                this.body = content.toString(CharsetUtil.UTF_8);
+            }
+        }
         return this.body;
+    }
+
+    /**
+     * Returns the raw request payload bytes without UTF-8 decoding or advancing the underlying
+     * {@link ByteBuf} reader index.
+     */
+    public byte[] rawBody() {
+        if (this.request == null) {
+            return EMPTY_BYTES;
+        }
+        ByteBuf content = this.request.content();
+        if (content == null) {
+            return EMPTY_BYTES;
+        }
+        int len = content.readableBytes();
+        if (len == 0) {
+            return EMPTY_BYTES;
+        }
+        byte[] out = new byte[len];
+        content.getBytes(content.readerIndex(), out);
+        return out;
     }
 
     @Override
@@ -330,9 +378,39 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
         return this.secure;
     }
 
+    /**
+     * Returns the request body as an {@link InputStream}, like the other tinystruct servers do.
+     * Each call returns a new stream starting at the beginning of the body; reading it does not
+     * affect {@link #body()} or {@link #rawBody()}. Valid while the request is being handled.
+     */
     @Override
-    public Object stream() {
-        return null;
+    public InputStream stream() {
+        ByteBuf content = this.request != null ? this.request.content() : null;
+        if (content == null) {
+            return InputStream.nullInputStream();
+        }
+        return new BodyInputStream(content.duplicate());
+    }
+
+    /** Reads a body buffer; {@link #readAllBytes()} copies it in one step. */
+    private static final class BodyInputStream extends ByteBufInputStream {
+        private final ByteBuf buffer;
+
+        BodyInputStream(ByteBuf buffer) {
+            super(buffer);
+            this.buffer = buffer;
+        }
+
+        @Override
+        public byte[] readAllBytes() {
+            int len = this.buffer.readableBytes();
+            if (len == 0) {
+                return EMPTY_BYTES;
+            }
+            byte[] out = new byte[len];
+            this.buffer.readBytes(out);
+            return out;
+        }
     }
 
     /**
@@ -340,7 +418,9 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
      */
     @Override
     public String[] parameterNames() {
-        return this.params.isEmpty() ? EMPTY_STRINGS : this.params.keySet().toArray(EMPTY_STRINGS);
+        return (this.params == null || this.params.isEmpty())
+                ? EMPTY_STRINGS
+                : this.params.keySet().toArray(EMPTY_STRINGS);
     }
 
     @Override
@@ -355,6 +435,13 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
 
     @Override
     public Headers headers() {
+        if (this.headers == null) {
+            this.headers = new Headers();
+            if (this.request != null) {
+                HttpHeaders nettyHeaders = this.request.headers();
+                nettyHeaders.forEach(h -> this.headers.add(Header.value0f(h.getKey()).set(h.getValue())));
+            }
+        }
         return this.headers;
     }
 
@@ -367,7 +454,7 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
     }
 
     @Override
-    public Request<FullHttpRequest, Object> setMethod(Method method) {
+    public Request<FullHttpRequest, InputStream> setMethod(Method method) {
         this.method = method;
         return this;
     }
@@ -378,15 +465,18 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, Object> {
     }
 
     @Override
-    public Request<FullHttpRequest, Object> setUri(String uri) {
+    public Request<FullHttpRequest, InputStream> setUri(String uri) {
         this.uri = uri;
         return this;
     }
 
     @Override
     public String getParameter(String name) {
-        if (null != this.params.get(name) && !this.params.get(name).isEmpty()) {
-            return this.params.get(name).get(0);
+        if (this.params != null) {
+            List<String> values = this.params.get(name);
+            if (values != null && !values.isEmpty()) {
+                return values.get(0);
+            }
         }
         return null;
     }
