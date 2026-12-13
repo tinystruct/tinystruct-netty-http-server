@@ -128,10 +128,17 @@ public class HttpResponseCompressor extends HttpContentCompressor {
         if (!(response instanceof FullHttpResponse)) {
             return null;
         }
+        /*
+         * Check body length before inspecting Content-Type or Content-Encoding headers so small
+         * responses (e.g. plain-text or small JSON payloads) bypass header lookup and string
+         * normalization completely.
+         */
+        if (((FullHttpResponse) response).content().readableBytes() < this.minLength) {
+            return null;
+        }
         HttpHeaders headers = response.headers();
         if (headers.contains(HttpHeaderNames.CONTENT_ENCODING)
-                || !isCompressible(headers.get(HttpHeaderNames.CONTENT_TYPE))
-                || ((FullHttpResponse) response).content().readableBytes() < this.minLength) {
+                || !isCompressible(headers.get(HttpHeaderNames.CONTENT_TYPE))) {
             return null;
         }
         if (!headers.containsValue(HttpHeaderNames.VARY, ACCEPT_ENCODING, true)) {

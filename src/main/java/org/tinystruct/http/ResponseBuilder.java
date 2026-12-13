@@ -29,25 +29,30 @@ public class ResponseBuilder extends ResponseWrapper<FullHttpResponse, FullHttpR
         }
     }
 
+    /**
+     * Adds a response header using a single Netty header lookup (deduplicating case-insensitively)
+     * and substituting the cached {@link HttpHeaderNames#CONTENT_TYPE} {@code AsciiString} for the
+     * most frequent header name.
+     */
     @Override
     public void addHeader(String header, Object value) {
-        if (!this.response.headers().contains(header)) {
+        CharSequence name = "Content-Type".equals(header) ? HttpHeaderNames.CONTENT_TYPE : header;
+        HttpHeaders nettyHeaders = this.response.headers();
+        String existing = nettyHeaders.get(name);
+        if (existing == null) {
             if (this.headers != null) {
                 this.headers.add(new Header(header).set(value));
             }
             if (value instanceof Integer) {
-                this.response.headers().addInt(header, (Integer) value);
+                nettyHeaders.addInt(name, (Integer) value);
             } else {
-                this.response.headers().add(header, value);
+                nettyHeaders.add(name, value);
             }
-        } else {
-            String existing = this.response.headers().get(header);
-            if (existing == null || !existing.equalsIgnoreCase(value.toString())) {
-                if (value instanceof Integer) {
-                    this.response.headers().addInt(header, (Integer) value);
-                } else {
-                    this.response.headers().add(header, value);
-                }
+        } else if (!existing.equalsIgnoreCase(value.toString())) {
+            if (value instanceof Integer) {
+                nettyHeaders.addInt(name, (Integer) value);
+            } else {
+                nettyHeaders.add(name, value);
             }
         }
     }

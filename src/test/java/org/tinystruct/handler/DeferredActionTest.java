@@ -93,6 +93,58 @@ class DeferredActionTest {
                     () -> future.complete(((RequestBuilder) request).rawBody()), 10, TimeUnit.MILLISECONDS);
             return future;
         }
+
+        // Static: the action runs on a per-session clone of the app, not on the installed instance.
+        static volatile CompletableFuture<String> lastPending;
+
+        @Action("deferred-pending")
+        public CompletableFuture<String> deferredPending() {
+            CompletableFuture<String> f = new CompletableFuture<>();
+            lastPending = f;
+            return f;
+        }
+
+        /** Sets a header straight from a request value, which ResponseHeaders would have cleaned. */
+        @Action("echo-header")
+        public String echoHeader(Request<?, ?> request, Response<?, ?> response) {
+            response.addHeader("X-Echo", request.getParameter("v"));
+            return "ok";
+        }
+
+        @Action("route-a")
+        public String routeA() {
+            return "a";
+        }
+
+        @Action("route-b")
+        public String routeB() {
+            return "b";
+        }
+
+        @Action("deferred-completed")
+        public CompletableFuture<String> deferredCompleted() {
+            return CompletableFuture.completedFuture("instant");
+        }
+
+        @Action("deferred-runtime-error")
+        public CompletableFuture<String> deferredRuntimeError() {
+            CompletableFuture<String> f = new CompletableFuture<>();
+            f.completeExceptionally(new IllegalStateException("boom"));
+            return f;
+        }
+
+        @Action("sum-query")
+        public String sumQuery(Request<?, ?> request, Response<?, ?> response) {
+            response.addHeader(Header.CONTENT_TYPE.name(), "text/plain; charset=UTF-8");
+            long sum = 0;
+            for (String name : request.parameterNames()) {
+                String v = request.getParameter(name);
+                if (v != null && !v.isEmpty()) {
+                    sum += Long.parseLong(v);
+                }
+            }
+            return Long.toString(sum);
+        }
     }
 
     private static FullHttpRequest get(String uri) {
@@ -117,6 +169,7 @@ class DeferredActionTest {
     }
 
     private static Configuration<String> config;
+    private static TestApp testApp;
 
     @BeforeAll
     static void setup() throws ApplicationException {
@@ -124,7 +177,8 @@ class DeferredActionTest {
         config.set("default.url_rewrite", "enabled");
         config.set("system.environment", "production");
         ApplicationManager.init(config);
-        ApplicationManager.install(new TestApp());
+        testApp = new TestApp();
+        ApplicationManager.install(testApp);
     }
 
     @Test
@@ -300,5 +354,211 @@ class DeferredActionTest {
             second.release();
         }
         channel.finishAndReleaseAll();
+    }
+
+    /**
+     * Verifies the fast path for an already-completed CompletableFuture: the response is written
+     * synchronously without retaining the request buffer or marking the channel in-flight.
+     */
+    @Test
+    void completedFutureFastPathWritesImmediately() {
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestHandler(config));
+        FullHttpRequest req = get("/deferred-completed");
+        channel.writeInbound(req);
+
+        FullHttpResponse resp = channel.readOutbound();
+        assertNotNull(resp, "already-completed future should write synchronously");
+        try {
+            assertEquals(HttpResponseStatus.OK, resp.status());
+            assertEquals("instant", resp.content().toString(CharsetUtil.UTF_8));
+        } finally {
+            resp.release();
+        }
+        assertEquals(0, req.refCnt(), "request buffer should be released");
+        channel.finishAndReleaseAll();
+    }
+
+    /**
+     * Closing the channel while a deferred stage is pending releases the queued pipelined requests
+     * at once, leaves the application's stage alone (it may be shared with other requests), and
+     * releases the in-flight request when the stage completes.
+     */
+    @Test
+    void channelInactiveReleasesQueuedRequestsWithoutCancellingTheStage() {
+        TestApp.lastPending = null;
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestHandler(config));
+        FullHttpRequest first = get("/deferred-pending");
+        FullHttpRequest second = get("/deferred-completed");
+        channel.writeInbound(first, second);
+
+        CompletableFuture<String> pending = TestApp.lastPending;
+        assertNotNull(pending);
+        assertFalse(pending.isDone());
+        assertEquals(1, first.refCnt(), "in-flight request is retained");
+        assertEquals(1, second.refCnt(), "queued pipelined request is retained");
+
+        channel.close();
+
+        assertFalse(pending.isDone(), "the application's stage must not be cancelled");
+        assertEquals(0, second.refCnt(), "queued pipelined request must be released on channelInactive");
+        assertEquals(1, first.refCnt(), "in-flight request stays valid while the stage may still read it");
+
+        assertTrue(pending.complete("late"));
+        assertEquals(0, first.refCnt(), "in-flight request must be released when the stage completes");
+        assertNull(channel.readOutbound(), "nothing is written to a closed channel");
+        channel.finishAndReleaseAll();
+    }
+
+    /** A CR/LF in a header value set by an action is rejected instead of injecting a header. */
+    @Test
+    void headerValueWithCrLfIsRejected() {
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestHandler(config));
+        channel.writeInbound(get("/echo-header?v=x%0d%0aSet-Cookie:%20evil=1"));
+
+        FullHttpResponse resp = channel.readOutbound();
+        assertNotNull(resp);
+        try {
+            assertEquals(HttpResponseStatus.INTERNAL_SERVER_ERROR, resp.status());
+            assertNull(resp.headers().get("X-Echo"));
+            for (String cookie : resp.headers().getAll(HttpHeaderNames.SET_COOKIE)) {
+                assertFalse(cookie.contains("evil"), "injected header: " + cookie);
+            }
+        } finally {
+            resp.release();
+        }
+        channel.finishAndReleaseAll();
+    }
+
+    /** The route comes from the URI's q, never from a form field of the same name. */
+    @Test
+    void formFieldCannotOverrideTheRoute() {
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestHandler(config));
+        byte[] form = "q=route-b".getBytes(CharsetUtil.UTF_8);
+        FullHttpRequest req = post("/?q=route-a", form);
+        req.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/x-www-form-urlencoded");
+        channel.writeInbound(req);
+
+        FullHttpResponse resp = channel.readOutbound();
+        assertNotNull(resp);
+        try {
+            assertEquals("a", resp.content().toString(CharsetUtil.UTF_8));
+        } finally {
+            resp.release();
+        }
+        channel.finishAndReleaseAll();
+    }
+
+    /**
+     * The fast query parser gives the same parameters as Netty's QueryStringDecoder for URIs with
+     * nothing to decode, and URI values replace form values of the same name on both paths.
+     */
+    @Test
+    void fastQueryParserMatchesQueryStringDecoder() {
+        String[] uris = {
+                "/p?a=1&b=2", "/p?a=1;b=2", "/p?a=1&a=2", "/p?=x&y", "/p?a=b=c", "/p?&&a=1&",
+                "/p?a#frag", "/p#x?a=1", "/p?", "/p?flag&empty=", "/?q=user/42&lang=en"
+        };
+        for (String uri : uris) {
+            RequestBuilder request = new RequestBuilder(get(uri));
+            java.util.Map<String, java.util.List<String>> expected =
+                    new io.netty.handler.codec.http.QueryStringDecoder(uri).parameters();
+            assertEquals(new java.util.TreeSet<>(expected.keySet()),
+                    new java.util.TreeSet<>(Arrays.asList(request.parameterNames())), "names for " + uri);
+            for (java.util.Map.Entry<String, java.util.List<String>> e : expected.entrySet()) {
+                assertEquals(e.getValue().get(0), request.getParameter(e.getKey()), e.getKey() + " in " + uri);
+            }
+        }
+
+        // URI values replace form values of the same name, on the fast and the decoder path alike.
+        for (String uri : new String[]{"/p?name=uri", "/p?name=ur%69"}) {
+            FullHttpRequest req = post(uri, "name=form&other=1".getBytes(CharsetUtil.UTF_8));
+            req.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/x-www-form-urlencoded");
+            RequestBuilder request = new RequestBuilder(req);
+            assertEquals("uri", request.getParameter("name"), uri);
+            assertEquals("1", request.getParameter("other"), uri);
+            req.release();
+        }
+    }
+
+    /**
+     * Verifies that a deferred CompletableFuture completing with a non-ApplicationException
+     * produces a 500 Internal Server Error response and closes the connection.
+     */
+    @Test
+    void deferredRuntimeExceptionReturns500AndClosesConnection() {
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestHandler(config));
+        channel.writeInbound(get("/deferred-runtime-error"));
+
+        FullHttpResponse resp = channel.readOutbound();
+        assertNotNull(resp);
+        try {
+            assertEquals(HttpResponseStatus.INTERNAL_SERVER_ERROR, resp.status());
+            assertEquals("Internal Server Error", resp.content().toString(CharsetUtil.UTF_8));
+        } finally {
+            resp.release();
+        }
+        assertFalse(channel.isOpen(), "connection should close after unhandled 500");
+        channel.finishAndReleaseAll();
+    }
+
+    /**
+     * Verifies RequestBuilder's fast-path simple query parser handles multiple parameters,
+     * empty values, and valueless flags accurately.
+     */
+    @Test
+    void queryParametersFastPathParsesSimpleAndEmptyValues() {
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestHandler(config));
+        channel.writeInbound(get("/sum-query?a=13&b=42&empty=&flag"));
+        FullHttpResponse resp = channel.readOutbound();
+        assertNotNull(resp);
+        try {
+            assertEquals(HttpResponseStatus.OK, resp.status());
+            assertEquals("55", resp.content().toString(CharsetUtil.UTF_8));
+        } finally {
+            resp.release();
+        }
+        channel.finishAndReleaseAll();
+    }
+
+    /**
+     * Verifies that concurrent requests to a stateless (templateRequired == false) application
+     * sharing one HttpRequestHandler maintain strict per-request parameter and response isolation.
+     */
+    @Test
+    void concurrentStatelessRequestsMaintainIsolation() throws Exception {
+        int threads = 8;
+        int perThread = 200;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+        HttpRequestHandler sharedHandler = new HttpRequestHandler(config);
+        try {
+            for (int t = 0; t < threads; t++) {
+                final int base = (t + 1) * 100;
+                futures.add(pool.submit(() -> {
+                    EmbeddedChannel ch = new EmbeddedChannel(sharedHandler);
+                    try {
+                        for (int i = 0; i < perThread; i++) {
+                            int a = base + i;
+                            int b = i;
+                            ch.writeInbound(get("/sum-query?a=" + a + "&b=" + b));
+                            FullHttpResponse resp = ch.readOutbound();
+                            assertNotNull(resp);
+                            try {
+                                assertEquals(String.valueOf(a + b), resp.content().toString(CharsetUtil.UTF_8));
+                            } finally {
+                                resp.release();
+                            }
+                        }
+                    } finally {
+                        ch.finishAndReleaseAll();
+                    }
+                }));
+            }
+            for (java.util.concurrent.Future<?> f : futures) {
+                f.get(30, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
     }
 }

@@ -7,6 +7,7 @@ import io.jsonwebtoken.MalformedJwtException;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufUtil;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
@@ -34,11 +35,13 @@ import org.tinystruct.http.security.TokenGuard;
 import org.tinystruct.system.ApplicationManager;
 import org.tinystruct.system.Configuration;
 import org.tinystruct.system.Language;
+import org.tinystruct.system.Settings;
 import org.tinystruct.system.annotation.Action;
 import org.tinystruct.system.annotation.Action.Mode;
 
 import java.io.InputStream;
 import java.util.ArrayDeque;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
@@ -62,6 +65,15 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
     private static final AsciiString CONTENT_TYPE_JSON_UTF8 = AsciiString.cached("application/json; charset=UTF-8");
     private static final AsciiString VARY_ORIGIN = AsciiString.cached("Origin");
     private static final AsciiString TRUE_VALUE = AsciiString.cached("true");
+    /** Cached wildcard CORS origin value to avoid repeated header-value encoding. */
+    private static final AsciiString STAR_VALUE = AsciiString.cached("*");
+    /**
+     * Header factory for responses. Validation stays on: actions set headers through
+     * {@link ResponseBuilder#addHeader} and {@code sendRedirect}, often with values derived from
+     * the request, and validation is what rejects a CR/LF that would inject headers or split the
+     * response.
+     */
+    private static final HttpHeadersFactory RESPONSE_HEADERS_FACTORY = DefaultHttpHeadersFactory.headersFactory();
     private static final AttributeKey<PendingResponses> PENDING =
             AttributeKey.valueOf(HttpRequestHandler.class, "pendingResponses");
 
@@ -77,8 +89,88 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
     private static final Logger logger = Logger.getLogger(HttpRequestHandler.class.getName());
     private final Configuration<String> configuration;
+    private final boolean isSettingsConfig;
     private final ExecutorService asyncExecutor;
     private final boolean tls;
+    private volatile ConfigSnapshot configSnapshot;
+
+    /**
+     * Immutable snapshot of hot-path server configuration derived from {@link Configuration}.
+     * Refreshed automatically whenever {@link Settings#version()} advances, replacing ~10
+     * per-request property map lookups and string splits with a single volatile version check.
+     */
+    private static final class ConfigSnapshot {
+        final long version;
+        final String allowedOrigins;
+        final String[] allowedOriginList;
+        final boolean allowCredentials;
+        final CharSequence exposeHeaders;
+        final String serverName;
+        final String[] allowedServerNames;
+        final boolean sslEnabled;
+        final boolean urlRewriteEnabled;
+        final String urlPrefix;
+        final String defaultHostname;
+        final String defaultHomePage;
+        final String language;
+
+        ConfigSnapshot(Configuration<String> cfg, long version) {
+            this.version = version;
+            String origins = cfg.get("cors.allowed.origins");
+            this.allowedOrigins = (origins != null && !origins.trim().isEmpty()) ? origins.trim() : null;
+            if (this.allowedOrigins != null && !"*".equals(this.allowedOrigins)) {
+                String[] parts = this.allowedOrigins.split(",");
+                for (int i = 0; i < parts.length; i++) {
+                    parts[i] = parts[i].trim();
+                }
+                this.allowedOriginList = parts;
+            } else {
+                this.allowedOriginList = null;
+            }
+            this.allowCredentials = "true".equalsIgnoreCase(cfg.get("cors.allow.credentials"));
+            String expose = cfg.get("cors.exposed.headers");
+            this.exposeHeaders = (expose == null || expose.isEmpty()) ? AsciiString.EMPTY_STRING : AsciiString.cached(expose);
+            String srvName = cfg.get("server.name");
+            if (srvName != null && !srvName.trim().isEmpty()) {
+                this.serverName = srvName.trim();
+                String[] names = this.serverName.split(",");
+                for (int i = 0; i < names.length; i++) {
+                    names[i] = names[i].trim();
+                }
+                this.allowedServerNames = names;
+            } else {
+                this.serverName = null;
+                this.allowedServerNames = null;
+            }
+            this.sslEnabled = Boolean.parseBoolean(cfg.getOrDefault("ssl.enabled", "false"));
+            String rewrite = cfg.get("default.url_rewrite");
+            this.urlRewriteEnabled = "enabled".equalsIgnoreCase(rewrite);
+            this.urlPrefix = (rewrite != null && !this.urlRewriteEnabled) ? "/?q=" : "/";
+            String defHost = cfg.get("default.hostname");
+            this.defaultHostname = (defHost != null && defHost.length() > 3) ? defHost : null;
+            this.defaultHomePage = cfg.getOrDefault("default.home.page", "say/Praise the Lord.");
+            this.language = cfg.get("language");
+        }
+    }
+
+    /**
+     * Returns an up-to-date {@link ConfigSnapshot}, rebuilding it only when the backing
+     * {@link Settings} version has changed since the last request.
+     *
+     * @return current immutable configuration snapshot
+     */
+    private ConfigSnapshot currentConfig() {
+        if (!isSettingsConfig) {
+            return new ConfigSnapshot(configuration, -1L);
+        }
+        long v = Settings.version();
+        ConfigSnapshot snap = this.configSnapshot;
+        if (snap == null || snap.version != v) {
+            snap = new ConfigSnapshot(configuration, v);
+            this.configSnapshot = snap;
+        }
+        return snap;
+    }
 
     public HttpRequestHandler(Configuration<String> configuration) {
         this(configuration, null, false);
@@ -90,8 +182,12 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
     public HttpRequestHandler(Configuration<String> configuration, ExecutorService asyncExecutor, boolean tls) {
         this.configuration = configuration;
+        this.isSettingsConfig = configuration instanceof Settings;
         this.asyncExecutor = asyncExecutor;
         this.tls = tls;
+        if (this.isSettingsConfig) {
+            this.configSnapshot = new ConfigSnapshot(configuration, Settings.version());
+        }
     }
 
     @Override
@@ -101,7 +197,7 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         // answering first. HttpContentEncoder pairs responses with requests in the same order.
         PendingResponses pending = pendingOf(ctx);
         if (pending != null && pending.inFlight) {
-            pending.queued.add(original.retain());
+            pending.enqueue(original.retain());
             ctx.channel().config().setAutoRead(false); // stop reading until the backlog drains
             return;
         }
@@ -145,9 +241,14 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
         PendingResponses pending = pendingOf(ctx);
         if (pending != null) {
-            FullHttpRequest queued;
-            while ((queued = pending.queued.poll()) != null) {
-                ReferenceCountUtil.safeRelease(queued);
+            // An in-flight deferred stage is left alone: it belongs to the application and may be
+            // shared with other requests, so cancelling it here would fail them too. When it
+            // completes, writeDeferred sees the inactive channel and only releases the request.
+            if (pending.queued != null) {
+                FullHttpRequest queued;
+                while ((queued = pending.queued.poll()) != null) {
+                    ReferenceCountUtil.safeRelease(queued);
+                }
             }
         }
         super.channelInactive(ctx);
@@ -155,11 +256,21 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
     /**
      * Per-connection ordering state, created on the first async or deferred response. Only the
-     * channel's event loop touches it.
+     * channel's event loop touches it. The pipelined request queue is allocated lazily so
+     * non-pipelined async connections (e.g. tens of thousands of concurrent /delay requests)
+     * do not pay per-connection ArrayDeque allocations.
      */
     private static final class PendingResponses {
         boolean inFlight;
-        final ArrayDeque<FullHttpRequest> queued = new ArrayDeque<>(4);
+        ArrayDeque<FullHttpRequest> queued;
+
+        /** Lazily allocates the backlog queue and appends a retained pipelined request. */
+        void enqueue(FullHttpRequest req) {
+            if (queued == null) {
+                queued = new ArrayDeque<>(4);
+            }
+            queued.add(req);
+        }
     }
 
     private static PendingResponses pendingOf(ChannelHandlerContext ctx) {
@@ -171,10 +282,10 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
      * Marks the connection as waiting for a response that is written after this read. Must run on
      * the event loop.
      */
-    private static void markInFlight(ChannelHandlerContext ctx) {
+    private static PendingResponses markInFlight(ChannelHandlerContext ctx) {
         Channel channel = ctx.channel();
         if (channel == null) {
-            return;
+            return null;
         }
         PendingResponses pending = channel.attr(PENDING).get();
         if (pending == null) {
@@ -182,6 +293,7 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             channel.attr(PENDING).set(pending);
         }
         pending.inFlight = true;
+        return pending;
     }
 
     /**
@@ -189,14 +301,24 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
      * that arrived meanwhile, in order, and resumes reading when none is left.
      */
     private void resumeAfterInFlight(ChannelHandlerContext ctx) {
-        PendingResponses pending = pendingOf(ctx);
+        resumeAfterInFlight(ctx, pendingOf(ctx));
+    }
+
+    private void resumeAfterInFlight(ChannelHandlerContext ctx, PendingResponses pending) {
         if (pending == null) {
             return;
         }
         pending.inFlight = false;
+        ArrayDeque<FullHttpRequest> q = pending.queued;
+        if (q == null || q.isEmpty()) {
+            if (ctx.channel() != null && ctx.channel().isActive() && !ctx.channel().config().isAutoRead()) {
+                ctx.channel().config().setAutoRead(true);
+            }
+            return;
+        }
         boolean processed = false;
         FullHttpRequest next;
-        while (!pending.inFlight && (next = pending.queued.poll()) != null) {
+        while (!pending.inFlight && (next = q.poll()) != null) {
             processed = true;
             try {
                 process(ctx, next);
@@ -207,7 +329,7 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         if (processed) {
             ctx.flush(); // no channelReadComplete follows, so flush what the drained requests wrote
         }
-        if (!pending.inFlight && pending.queued.isEmpty() && ctx.channel().isActive()
+        if (!pending.inFlight && q.isEmpty() && ctx.channel().isActive()
                 && !ctx.channel().config().isAutoRead()) {
             ctx.channel().config().setAutoRead(true);
         }
@@ -227,26 +349,28 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
     }
 
     private void handle(ChannelHandlerContext ctx, FullHttpRequest original) {
+        final ConfigSnapshot cfg = currentConfig();
         String origin = original.headers().get(HttpHeaderNames.ORIGIN);
         // Allow origins: prefer explicit setting, otherwise echo Origin or wildcard
-        String allowOrigin = getAllowOrigin(origin);
-        FullHttpResponse response = new DefaultFullHttpResponse(HTTP_1_1, OK);
+        CharSequence allowOrigin = getAllowOrigin(cfg, origin);
+        FullHttpResponse response = new DefaultFullHttpResponse(
+                HTTP_1_1, OK, Unpooled.EMPTY_BUFFER, RESPONSE_HEADERS_FACTORY.newHeaders(), EmptyHttpHeaders.INSTANCE);
+        HttpHeaders respHeaders = response.headers();
         if (allowOrigin != null) {
-            response.headers().set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN, allowOrigin);
+            respHeaders.set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN, allowOrigin);
         }
         // Make responses vary by Origin when echoing it
         if (origin != null) {
-            response.headers().set(HttpHeaderNames.VARY, VARY_ORIGIN);
+            respHeaders.set(HttpHeaderNames.VARY, VARY_ORIGIN);
         }
 
         // Allow credentials if explicitly enabled in settings
-        if ("true".equalsIgnoreCase(configuration.get("cors.allow.credentials"))) {
-            response.headers().set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_CREDENTIALS, TRUE_VALUE);
+        if (cfg.allowCredentials) {
+            respHeaders.set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_CREDENTIALS, TRUE_VALUE);
         }
 
         // Expose specific response headers for clients to read (configure via cors.exposed.headers)
-        String exposeHeaders = configuration.getOrDefault("cors.exposed.headers", "");
-        response.headers().set(ACCESS_CONTROL_EXPOSE_HEADERS, exposeHeaders);
+        respHeaders.set(ACCESS_CONTROL_EXPOSE_HEADERS, cfg.exposeHeaders);
 
         // Handle CORS preflight (OPTIONS) requests up-front: these have no body.
         if (original.method() == HttpMethod.OPTIONS) {
@@ -258,37 +382,36 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             // sensible defaults
             String allowMethods = configuration.getOrDefault("cors.allowed.methods",
                     acrMethod != null ? acrMethod : "GET,POST,PUT,DELETE,OPTIONS,PATCH");
-            response.headers().set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_METHODS, allowMethods);
+            respHeaders.set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_METHODS, allowMethods);
 
             // Allow headers: prefer configured list, otherwise echo requested or common headers
             String allowHeaders = configuration.getOrDefault("cors.allowed.headers", acrHeaders != null ? acrHeaders : "Content-Type,Authorization");
-            response.headers().set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_HEADERS, allowHeaders);
+            respHeaders.set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_HEADERS, allowHeaders);
 
             // Cache the preflight response for a configurable duration (seconds)
             String maxAge = configuration.getOrDefault("cors.preflight.maxage", "3600");
-            response.headers().set(HttpHeaderNames.ACCESS_CONTROL_MAX_AGE, maxAge);
+            respHeaders.set(HttpHeaderNames.ACCESS_CONTROL_MAX_AGE, maxAge);
 
             response.setStatus(HttpResponseStatus.NO_CONTENT);
-            response.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
+            respHeaders.remove(HttpHeaderNames.CONTENT_LENGTH);
             ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
             return;
         }
 
         // Enforce server name restriction if configured
-        String configuredServerName = configuration.get("server.name");
-        if (configuredServerName != null && !configuredServerName.trim().isEmpty()) {
+        if (cfg.allowedServerNames != null) {
             String hostHeader = original.headers().get(HttpHeaderNames.HOST);
             boolean hostAllowed = false;
             if (hostHeader != null) {
-                for (String allowed : configuredServerName.split(",")) {
-                    if (hostHeader.equalsIgnoreCase(allowed.trim())) {
+                for (String allowed : cfg.allowedServerNames) {
+                    if (hostHeader.equalsIgnoreCase(allowed)) {
                         hostAllowed = true;
                         break;
                     }
                 }
             }
             if (!hostAllowed) {
-                logger.warning("Rejected request: Host header '" + hostHeader + "' does not match any configured server.name '" + configuredServerName.trim() + "'");
+                logger.warning("Rejected request: Host header '" + hostHeader + "' does not match any configured server.name '" + cfg.serverName + "'");
                 sendErrorResponse(ctx, response, "Bad Request: Invalid server name.", allowOrigin);
                 return;
             }
@@ -296,16 +419,14 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
         // Decide whether to close the connection or not.
         boolean keepAlive = HttpUtil.isKeepAlive(original);
-        boolean ssl = this.tls || Boolean.parseBoolean(configuration.getOrDefault("ssl.enabled", "false"));
+        boolean ssl = this.tls || cfg.sslEnabled;
 
         RequestBuilder request = new RequestBuilder(original, ssl);
-        Context context = new ApplicationContext();
-        // Use the session id without creating the session. An action that calls
-        // request.getSession() creates it under this same id; other requests store nothing.
-        // The id is also the key of this request's application clone (AbstractApplication.init),
-        // so it must be set even without a session: a null id would make every sessionless
-        // request share one clone and its per-request state (template name, output, ...).
-        context.setId(request.sessionId());
+        ApplicationContext context = new ApplicationContext();
+        // Reserve the session id lazily: only requests that actually read context.getId()
+        // (e.g. template applications, SSE, or actions inspecting context id) or call
+        // request.getSession() pay the cost of generating a cryptographic random id.
+        context.setIdSupplier(request::sessionId);
 
         // Compute CORS headers FIRST — they must be present on every response,
         // including error responses returned before any further processing.
@@ -315,29 +436,33 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             sendErrorResponse(ctx, response, authStatus == ResponseStatus.UNAUTHORIZED ? "Invalid or expired token." : authStatus.toString(), allowOrigin);
             return;
         }
-        this.service(ctx, context, original, request, new ResponseBuilder(response, ctx), keepAlive);
+        this.service(ctx, cfg, context, original, request, new ResponseBuilder(response, ctx), keepAlive);
     }
 
-    private String getAllowOrigin(String origin) {
-        // Get the configured allowed origins.
-        String allowedOrigins = configuration.get("cors.allowed.origins");
-
-        if (allowedOrigins == null || allowedOrigins.trim().isEmpty()) {
-            return origin != null ? origin : "*";
+    /**
+     * Resolves the {@code Access-Control-Allow-Origin} header value against the cached
+     * {@link ConfigSnapshot}, returning a cached {@link AsciiString} wildcard when possible.
+     *
+     * @param cfg    current configuration snapshot
+     * @param origin incoming {@code Origin} request header, or {@code null}
+     * @return the allowed origin header value, or {@code null} if the origin is not permitted
+     */
+    private static CharSequence getAllowOrigin(ConfigSnapshot cfg, String origin) {
+        String allowedOrigins = cfg.allowedOrigins;
+        if (allowedOrigins == null) {
+            return origin != null ? origin : STAR_VALUE;
         }
 
         if ("*".equals(allowedOrigins)) {
-            // If credentials are allowed, we MUST echo the origin instead of returning "*"
-            if ("true".equalsIgnoreCase(configuration.get("cors.allow.credentials"))) {
-                return origin != null ? origin : "*";
+            if (cfg.allowCredentials) {
+                return origin != null ? origin : STAR_VALUE;
             }
-            return "*";
+            return STAR_VALUE;
         }
 
-        if (origin != null) {
-            String[] origins = allowedOrigins.split(",");
-            for (String allowed : origins) {
-                if (origin.equalsIgnoreCase(allowed.trim())) {
+        if (origin != null && cfg.allowedOriginList != null) {
+            for (String allowed : cfg.allowedOriginList) {
+                if (origin.equalsIgnoreCase(allowed)) {
                     return origin;
                 }
             }
@@ -346,10 +471,12 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         return null;
     }
 
-    private void service(final ChannelHandlerContext ctx, final Context context, final FullHttpRequest rawReq,
+    private void service(final ChannelHandlerContext ctx, final ConfigSnapshot cfg, final Context context, final FullHttpRequest rawReq,
                          final Request<FullHttpRequest, InputStream> request,
                          ResponseBuilder response, boolean keepAlive) {
-        if (!(request instanceof RequestBuilder) || ((RequestBuilder) request).hasParameters()) {
+        boolean isRequestBuilder = request instanceof RequestBuilder;
+        RequestBuilder reqBuilder = isRequestBuilder ? (RequestBuilder) request : null;
+        if (!isRequestBuilder || reqBuilder.hasCliFlagParameters()) {
             String[] parameterNames = request.parameterNames();
             for (String parameter : parameterNames) {
                 if (parameter.startsWith("--")) {
@@ -368,35 +495,21 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         }
         Object message;
         try {
-            String lang = request.getParameter("lang");
-            if (lang != null && !lang.trim().isEmpty()) {
-                String name = lang.replace('-', '_');
+            if (!isRequestBuilder || reqBuilder.hasParameters()) {
+                String lang = request.getParameter("lang");
+                if (lang != null && !lang.trim().isEmpty()) {
+                    String name = lang.replace('-', '_');
 
-                if (Language.support(name) && !lang.equalsIgnoreCase(this.configuration.get("language"))) {
-                    context.setAttribute(LANGUAGE, name);
+                    if (Language.support(name) && !lang.equalsIgnoreCase(cfg.language)) {
+                        context.setAttribute(LANGUAGE, name);
+                    }
                 }
             }
 
-            String url_prefix = "/";
-            if (this.configuration.get("default.url_rewrite") != null && !"enabled".equalsIgnoreCase(this.configuration.get("default.url_rewrite"))) {
-                url_prefix = "/?q=";
-            }
+            String hostName = cfg.defaultHostname != null ? cfg.defaultHostname : host;
+            String http_protocol = request.isSecure() ? "https://" : "http://";
 
-            String hostName;
-            if ((hostName = this.configuration.get("default.hostname")) != null) {
-                if (hostName.length() <= 3) {
-                    hostName = host;
-                }
-            } else {
-                hostName = host;
-            }
-
-            String http_protocol = "http://";
-            if (request.isSecure()) {
-                http_protocol = "https://";
-            }
-
-            context.setAttribute(HTTP_HOST, http_protocol + hostName + url_prefix);
+            context.setAttribute(HTTP_HOST, http_protocol + hostName + cfg.urlPrefix);
             context.setAttribute(HTTP_REQUEST, request);
             context.setAttribute(HTTP_RESPONSE, response);
 
@@ -408,10 +521,9 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
             String query = request.query();
             // With clean URLs enabled, /user/42 routes like /?q=user/42 when no q is given.
-            if ((query == null || query.isEmpty())
-                    && "enabled".equalsIgnoreCase(this.configuration.get("default.url_rewrite"))) {
-                String path = (request instanceof RequestBuilder)
-                        ? ((RequestBuilder) request).path()
+            if ((query == null || query.isEmpty()) && cfg.urlRewriteEnabled) {
+                String path = isRequestBuilder
+                        ? reqBuilder.path()
                         : new QueryStringDecoder(request.uri()).path();
                 if (path != null && path.length() > 1) {
                     query = path.substring(1);
@@ -421,9 +533,9 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             final Mode effectiveMode;
             if (query != null && query.length() > 1) {
                 effectiveQuery = query;
-                effectiveMode = Mode.fromName(request.method().name());
+                effectiveMode = rawReq != null ? modeFromHttpMethod(rawReq.method()) : Mode.fromName(request.method().name());
             } else {
-                effectiveQuery = this.configuration.getOrDefault("default.home.page", "say/Praise the Lord.");
+                effectiveQuery = cfg.defaultHomePage;
                 effectiveMode = Action.Mode.HTTP_GET;
             }
 
@@ -439,7 +551,7 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                     final String resolvedHost = host;
                     final ResponseBuilder respBuilder = response;
                     // Later requests on this connection wait until this response is written.
-                    markInFlight(ctx);
+                    final PendingResponses pending = markInFlight(ctx);
                     try {
                         this.asyncExecutor.execute(() -> {
                             Variables.clear();
@@ -451,37 +563,46 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                                     if (asyncMessage instanceof CompletionStage<?>) {
                                         // finishDeferred writes the response and resumes the connection.
                                         deferred = true;
-                                        handleDeferred(ctx, rawReq, request, respBuilder, (CompletionStage<?>) asyncMessage, resolvedHost, keepAlive, effectiveQuery);
+                                        handleDeferred(ctx, pending, rawReq, request, respBuilder, (CompletionStage<?>) asyncMessage, resolvedHost, keepAlive, effectiveQuery);
                                         return;
                                     }
                                     if (asyncMessage == null) {
                                         asyncMessage = "No response retrieved!";
                                     } else if (asyncMessage instanceof Response) {
-                                        if (ctx.channel() == null || ctx.channel().isActive()) {
-                                            ChannelFuture future = ctx.writeAndFlush(((Response) asyncMessage).get());
-                                            if (!keepAlive) {
-                                                future.addListener(ChannelFutureListener.CLOSE);
+                                        final Object rawResp = ((Response<?, ?>) asyncMessage).get();
+                                        completeAsyncOnEventLoop(ctx, pending, () -> {
+                                            if (ctx.channel() == null || ctx.channel().isActive()) {
+                                                ChannelFuture future = ctx.writeAndFlush(rawResp);
+                                                if (!keepAlive && future != null) {
+                                                    future.addListener(ChannelFutureListener.CLOSE);
+                                                }
                                             }
-                                        }
+                                        });
+                                        deferred = true;
                                         return;
                                     }
                                 } catch (ApplicationException e) {
                                     asyncMessage = handleActionException(e, respBuilder);
                                 }
-                                writeFinalResponse(ctx, request, respBuilder, asyncMessage, resolvedHost, keepAlive, true);
+                                final Object finalMsg = asyncMessage;
+                                completeAsyncOnEventLoop(ctx, pending, () ->
+                                        writeFinalResponse(ctx, request, respBuilder, finalMsg, resolvedHost, keepAlive, true));
+                                deferred = true;
                             } catch (Throwable t) {
                                 logger.log(Level.SEVERE, "Unhandled error in async action: " + effectiveQuery, t);
-                                if (ctx.channel() == null || ctx.channel().isActive()) {
-                                    respBuilder.setStatus(ResponseStatus.INTERNAL_SERVER_ERROR);
-                                    writeFinalResponse(ctx, request, respBuilder, "Internal Server Error", resolvedHost, false, true);
-                                }
+                                completeAsyncOnEventLoop(ctx, pending, () -> {
+                                    if (ctx.channel() == null || ctx.channel().isActive()) {
+                                        respBuilder.setStatus(ResponseStatus.INTERNAL_SERVER_ERROR);
+                                        writeFinalResponse(ctx, request, respBuilder, "Internal Server Error", resolvedHost, false, true);
+                                    }
+                                });
+                                deferred = true;
                             } finally {
                                 if (rawReq != null) {
                                     ReferenceCountUtil.safeRelease(rawReq);
                                 }
                                 Variables.clear();
                                 if (!deferred) {
-                                    // Runs after the write queued above, so the order holds.
                                     resumeAfterInFlightLater(ctx);
                                 }
                             }
@@ -493,15 +614,33 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
                         logger.log(Level.WARNING, "Async executor saturated, rejecting request: " + effectiveQuery, e);
                         response.setStatus(ResponseStatus.SERVICE_UNAVAILABLE);
                         writeFinalResponse(ctx, request, response, "Service Unavailable", host, false, false);
-                        resumeAfterInFlight(ctx);
+                        resumeAfterInFlight(ctx, pending);
                     }
                     return;
                 }
 
                 message = ApplicationManager.execute(action, effectiveQuery, context, effectiveMode);
                 if (message instanceof CompletionStage<?>) {
-                    markInFlight(ctx);
-                    handleDeferred(ctx, rawReq, request, response, (CompletionStage<?>) message, host, keepAlive, effectiveQuery);
+                    CompletionStage<?> stage = (CompletionStage<?>) message;
+                    // Fast-path already-completed CompletableFuture (e.g. cache hit or immediate error):
+                    // write directly in this read without retaining rawReq, marking inFlight, or
+                    // allocating a whenComplete lambda.
+                    if (stage instanceof CompletableFuture<?>) {
+                        CompletableFuture<?> cf = (CompletableFuture<?>) stage;
+                        if (cf.isDone()) {
+                            Object val = null;
+                            Throwable err = null;
+                            try {
+                                val = cf.getNow(null);
+                            } catch (Throwable t) {
+                                err = t;
+                            }
+                            writeDeferred(ctx, request, response, val, err, host, keepAlive, effectiveQuery, false);
+                            return;
+                        }
+                    }
+                    PendingResponses pending = markInFlight(ctx);
+                    handleDeferred(ctx, pending, rawReq, request, response, stage, host, keepAlive, effectiveQuery);
                     return;
                 }
                 if (message == null && query != null && query.length() > 1) {
@@ -524,16 +663,48 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
     }
 
     /**
+     * Marshals an {@code @Action(isAsync = true)} response write and {@link #resumeAfterInFlight}
+     * onto the channel's event loop in a single task submission (instead of separate write and
+     * resume submissions), preserving HTTP/1.1 ordering with half the cross-thread wakeups.
+     *
+     * @param ctx         channel handler context
+     * @param pending     per-channel in-flight tracking state
+     * @param writeAction response-writing callback to execute on the event loop
+     */
+    private void completeAsyncOnEventLoop(ChannelHandlerContext ctx, PendingResponses pending, Runnable writeAction) {
+        if (ctx.executor() == null || ctx.executor().inEventLoop()) {
+            try {
+                writeAction.run();
+            } finally {
+                resumeAfterInFlight(ctx, pending);
+            }
+            return;
+        }
+        try {
+            ctx.executor().execute(() -> {
+                try {
+                    writeAction.run();
+                } finally {
+                    resumeAfterInFlight(ctx, pending);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            logger.log(Level.FINE, "Event loop rejected async completion task", e);
+        }
+    }
+
+    /**
      * Completes a request whose action returned a {@link CompletionStage} without blocking the
      * Netty event loop or spawning a worker thread. When the stage completes on the channel's own
      * event loop (for example via {@link ResponseBuilder#executor()}), the response is written
      * directly in-thread with no cross-thread handoff.
      * <p>
      * Requests that arrive on the same connection meanwhile are answered after this one, in order.
-     * There is no timeout: a stage that never completes holds its connection, so actions should
-     * always complete the stage, exceptionally if need be.
+     * There is no timeout, and the stage is not cancelled when the client disconnects: a stage
+     * that never completes holds its request buffer, so actions should always complete the stage,
+     * exceptionally if need be.
      */
-    private void handleDeferred(ChannelHandlerContext ctx, FullHttpRequest rawReq,
+    private void handleDeferred(ChannelHandlerContext ctx, PendingResponses pending, FullHttpRequest rawReq,
                                 Request<FullHttpRequest, InputStream> request,
                                 ResponseBuilder response, CompletionStage<?> stage, String host,
                                 boolean keepAlive, String query) {
@@ -546,34 +717,34 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         stage.whenComplete((value, throwable) -> {
             if (ctx.executor() != null && !ctx.executor().inEventLoop()) {
                 try {
-                    ctx.executor().execute(() -> finishDeferred(ctx, rawReq, request, response, value, throwable, host, keepAlive, query));
+                    ctx.executor().execute(() -> finishDeferred(ctx, pending, rawReq, request, response, value, throwable, host, keepAlive, query));
                 } catch (RejectedExecutionException e) {
                     // Event loop shutting down; the connection is going away with it.
                     ReferenceCountUtil.safeRelease(rawReq);
                 }
             } else {
-                finishDeferred(ctx, rawReq, request, response, value, throwable, host, keepAlive, query);
+                finishDeferred(ctx, pending, rawReq, request, response, value, throwable, host, keepAlive, query);
             }
         });
     }
 
-    private void finishDeferred(ChannelHandlerContext ctx, FullHttpRequest rawReq,
+    private void finishDeferred(ChannelHandlerContext ctx, PendingResponses pending, FullHttpRequest rawReq,
                                 Request<FullHttpRequest, InputStream> request,
                                 ResponseBuilder response, Object value, Throwable throwable,
                                 String host, boolean keepAlive, String query) {
         try {
-            writeDeferred(ctx, request, response, value, throwable, host, keepAlive, query);
+            writeDeferred(ctx, request, response, value, throwable, host, keepAlive, query, true);
         } finally {
             if (rawReq != null) {
                 ReferenceCountUtil.safeRelease(rawReq);
             }
-            resumeAfterInFlight(ctx);
+            resumeAfterInFlight(ctx, pending);
         }
     }
 
     private void writeDeferred(ChannelHandlerContext ctx, Request<FullHttpRequest, InputStream> request,
                                ResponseBuilder response, Object value, Throwable throwable,
-                               String host, boolean keepAlive, String query) {
+                               String host, boolean keepAlive, String query, boolean flushImmediately) {
         if (ctx.channel() != null && !ctx.channel().isActive()) {
             return;
         }
@@ -584,23 +755,23 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             }
             if (cause instanceof ApplicationException) {
                 Object errMessage = handleActionException((ApplicationException) cause, response);
-                writeFinalResponse(ctx, request, response, errMessage, host, keepAlive, true);
+                writeFinalResponse(ctx, request, response, errMessage, host, keepAlive, flushImmediately);
             } else {
                 logger.log(Level.SEVERE, "Unhandled error in deferred action: " + query, cause);
                 response.setStatus(ResponseStatus.INTERNAL_SERVER_ERROR);
-                writeFinalResponse(ctx, request, response, "Internal Server Error", host, false, true);
+                writeFinalResponse(ctx, request, response, "Internal Server Error", host, false, flushImmediately);
             }
             return;
         }
         if (value instanceof Response<?, ?>) {
-            ChannelFuture future = ctx.writeAndFlush(((Response<?, ?>) value).get());
+            ChannelFuture future = writeResponse(ctx, ((Response<?, ?>) value).get(), flushImmediately);
             if (!keepAlive && future != null) {
                 future.addListener(ChannelFutureListener.CLOSE);
             }
             return;
         }
         Object out = value != null ? value : "No response retrieved!";
-        writeFinalResponse(ctx, request, response, out, host, keepAlive, true);
+        writeFinalResponse(ctx, request, response, out, host, keepAlive, flushImmediately);
     }
 
     private Object handleActionException(ApplicationException e, ResponseBuilder response) {
@@ -642,8 +813,15 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
             resp = alloc != null ? ByteBufUtil.writeUtf8(alloc, errText) : copiedBuffer(errText, CharsetUtil.UTF_8);
         }
 
-        FullHttpResponse finalResponse = response.get().replace(resp);
-        HttpHeaders outHeaders = finalResponse.headers();
+        /*
+         * Wrap the body ByteBuf with the existing HttpHeaders and EmptyHttpHeaders.INSTANCE directly
+         * instead of calling response.get().replace(resp), avoiding a second HttpHeaders allocation
+         * and deep header copy on every response.
+         */
+        FullHttpResponse orig = response.get();
+        HttpHeaders outHeaders = orig.headers();
+        FullHttpResponse finalResponse = new DefaultFullHttpResponse(
+                orig.protocolVersion(), orig.status(), resp, outHeaders, EmptyHttpHeaders.INSTANCE);
         // Send a session cookie only when the request has a session: one the client already holds,
         // or one an action created. The cookie counts only if it carries the id the server is
         // actually using; a client-supplied id that was rejected or regenerated is replaced.
@@ -860,17 +1038,36 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
     }
 
     private void sendErrorResponse(ChannelHandlerContext ctx, FullHttpResponse response, String message,
-                                   String allowOrigin) {
+                                   CharSequence allowOrigin) {
         ByteBuf content = copiedBuffer(message, CharsetUtil.UTF_8);
-        FullHttpResponse fullResponse = response.replace(content);
+        FullHttpResponse fullResponse = new DefaultFullHttpResponse(
+                response.protocolVersion(), response.status(), content, response.headers(), EmptyHttpHeaders.INSTANCE);
         fullResponse.headers().set(HttpHeaderNames.CONTENT_TYPE, CONTENT_TYPE_TEXT_UTF8);
         fullResponse.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
         // CORS header must be present even on error responses so the browser
         // can read the status code and body instead of reporting a CORS failure.
-        if (allowOrigin != null && !allowOrigin.isEmpty()) {
+        if (allowOrigin != null && allowOrigin.length() > 0) {
             fullResponse.headers().set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN, allowOrigin);
         }
         ctx.writeAndFlush(fullResponse).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    /**
+     * Maps a Netty {@link HttpMethod} singleton to tinystruct's {@link Mode} using reference
+     * equality for standard HTTP verbs, avoiding string-based enum lookups on the hot path.
+     *
+     * @param m Netty HTTP method
+     * @return corresponding tinystruct {@link Mode}
+     */
+    private static Mode modeFromHttpMethod(HttpMethod m) {
+        if (m == HttpMethod.GET) return Mode.HTTP_GET;
+        if (m == HttpMethod.POST) return Mode.HTTP_POST;
+        if (m == HttpMethod.PUT) return Mode.HTTP_PUT;
+        if (m == HttpMethod.DELETE) return Mode.HTTP_DELETE;
+        if (m == HttpMethod.PATCH) return Mode.HTTP_PATCH;
+        if (m == HttpMethod.HEAD) return Mode.HTTP_HEAD;
+        if (m == HttpMethod.OPTIONS) return Mode.HTTP_OPTIONS;
+        return Mode.fromName(m.name());
     }
 
     /**

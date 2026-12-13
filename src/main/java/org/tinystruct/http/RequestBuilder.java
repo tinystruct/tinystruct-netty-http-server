@@ -5,6 +5,7 @@ import io.netty.buffer.ByteBufInputStream;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.QueryStringDecoder;
 import io.netty.handler.codec.http.cookie.ServerCookieDecoder;
 import io.netty.handler.codec.http.multipart.*;
@@ -26,6 +27,8 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream>
     private Headers headers;
     private final Cookie[] cookies;
     private HashMap<String, List<String>> params;
+    /** Tracks whether any parsed parameter name starts with {@code "--"} (CLI-style flags). */
+    private boolean hasCliFlagParams;
     private final boolean secure;
     private List<FileEntity> attachments;
     private String query;
@@ -169,11 +172,25 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream>
             }
         }
 
-        // Fast-path plain URIs without query strings or percent-encoding (e.g. /baseline11, /json/10)
-        // to avoid allocating QueryStringDecoder and parameter maps on every request.
-        if (this.uri != null && this.uri.indexOf('?') < 0 && this.uri.indexOf('%') < 0) {
-            this.path = this.uri;
-            this.query = this.uri.isEmpty() ? null : "";
+        // Fast-path plain URIs without percent-encoding or '+' (nothing to decode) to avoid
+        // allocating a QueryStringDecoder on every request. The result must match the decoder below.
+        if (this.uri != null && this.uri.indexOf('%') < 0 && this.uri.indexOf('+') < 0) {
+            int pathEnd = findPathEnd(this.uri);
+            if (pathEnd == this.uri.length()) {
+                this.path = this.uri;
+                this.query = this.uri.isEmpty() ? null : "";
+            } else {
+                this.path = this.uri.substring(0, pathEnd);
+                Map<String, List<String>> uriParams = parseSimpleQuery(this.uri, pathEnd);
+                for (Map.Entry<String, List<String>> element : uriParams.entrySet()) {
+                    this.setParameter(element.getKey(), element.getValue());
+                }
+                if (!this.path.isEmpty()) {
+                    // The route comes from the URI only, never from a form field named q.
+                    List<String> qValues = uriParams.get("q");
+                    this.query = qValues != null && !qValues.isEmpty() ? qValues.get(0) : "";
+                }
+            }
         } else {
             QueryStringDecoder q = parseQuery(request.uri(), true);
             this.path = q.path();
@@ -198,20 +215,107 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream>
         return this.attachments != null ? this.attachments : null;
     }
 
+    /** Same limit as {@link QueryStringDecoder}'s default. */
+    private static final int MAX_QUERY_PARAMS = 1024;
+
+    /** Index of the first {@code '?'} or {@code '#'}, or the length when there is neither. */
+    private static int findPathEnd(String uri) {
+        for (int i = 0, len = uri.length(); i < len; i++) {
+            char c = uri.charAt(i);
+            if (c == '?' || c == '#') {
+                return i;
+            }
+        }
+        return uri.length();
+    }
+
+    /**
+     * Parses the query of a URI that contains neither {@code '%'} nor {@code '+'}, so no value
+     * needs decoding. It follows {@link QueryStringDecoder}'s rules exactly ({@code '&'} and
+     * {@code ';'} separate parameters, {@code '#'} ends the query, a repeated name collects its
+     * values in order, at most {@value #MAX_QUERY_PARAMS} parameters), without the decoder's
+     * allocations. The caller stores the result with {@link #setParameter}, so URI values replace
+     * form values of the same name, as on the decoder path.
+     *
+     * @param uri  full request URI
+     * @param from index of the {@code '?'} or {@code '#'} that ends the path
+     * @return the parameters in URI order
+     */
+    private static Map<String, List<String>> parseSimpleQuery(String uri, int from) {
+        int len = uri.length();
+        if (from >= len) {
+            return Collections.emptyMap();
+        }
+        if (uri.charAt(from) == '?') {
+            from++;
+        }
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        int limit = MAX_QUERY_PARAMS;
+        int nameStart = from;
+        int valueStart = -1;
+        int i;
+        loop:
+        for (i = from; i < len; i++) {
+            switch (uri.charAt(i)) {
+                case '=':
+                    if (nameStart == i) {
+                        nameStart = i + 1;
+                    } else if (valueStart < nameStart) {
+                        valueStart = i + 1;
+                    }
+                    break;
+                case ';':
+                case '&':
+                    if (addSimpleParam(uri, nameStart, valueStart, i, out) && --limit == 0) {
+                        return out;
+                    }
+                    nameStart = i + 1;
+                    break;
+                case '#':
+                    break loop;
+                default:
+                    break;
+            }
+        }
+        addSimpleParam(uri, nameStart, valueStart, i, out);
+        return out;
+    }
+
+    private static boolean addSimpleParam(String s, int nameStart, int valueStart, int valueEnd,
+                                          Map<String, List<String>> out) {
+        if (nameStart >= valueEnd) {
+            return false;
+        }
+        if (valueStart <= nameStart) {
+            valueStart = valueEnd + 1;
+        }
+        String name = s.substring(nameStart, valueStart - 1);
+        String value = valueStart < valueEnd ? s.substring(valueStart, valueEnd) : "";
+        List<String> values = out.get(name);
+        if (values == null) {
+            values = new ArrayList<>(1);
+            out.put(name, values);
+        }
+        values.add(value);
+        return true;
+    }
+
     private QueryStringDecoder parseQuery(String uri, boolean hasPath) {
         QueryStringDecoder decoder = new QueryStringDecoder(uri, hasPath);
         Map<String, List<String>> parameters = decoder.parameters();
-        Iterator<Map.Entry<String, List<String>>> iterator = parameters.entrySet().iterator();
-        Map.Entry<String, List<String>> element;
-        while (iterator.hasNext()) {
-            element = iterator.next();
-            this.setParameter(element.getKey(), element.getValue());
+        if (!parameters.isEmpty()) {
+            for (Map.Entry<String, List<String>> element : parameters.entrySet()) {
+                this.setParameter(element.getKey(), element.getValue());
+            }
         }
 
         return decoder;
     }
 
     private void setParameter(String name, List<String> values) {
+        if (name != null && name.startsWith("--")) {
+            this.hasCliFlagParams = true;
+        }
         if (this.params == null) {
             this.params = new HashMap<>(4);
         }
@@ -220,6 +324,17 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream>
 
     public boolean hasParameters() {
         return this.params != null && !this.params.isEmpty();
+    }
+
+    /**
+     * Returns whether any parsed query/form parameter starts with {@code "--"}, letting
+     * {@link org.tinystruct.handler.HttpRequestHandler} skip allocating {@link #parameterNames()}
+     * on normal HTTP requests.
+     *
+     * @return {@code true} if at least one {@code "--"} parameter is present
+     */
+    public boolean hasCliFlagParameters() {
+        return this.hasCliFlagParams;
     }
 
     /**
@@ -445,10 +560,31 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream>
         return this.headers;
     }
 
+    /**
+     * Resolves the tinystruct {@link Method} from Netty's {@link HttpMethod} using reference
+     * equality for standard HTTP verbs before falling back to {@link Method#valueOf(String)}.
+     */
     @Override
     public Method method() {
         if (this.method == null) {
-            this.method = Method.valueOf(this.request.method().name());
+            HttpMethod m = this.request.method();
+            if (m == HttpMethod.GET) {
+                this.method = Method.GET;
+            } else if (m == HttpMethod.POST) {
+                this.method = Method.POST;
+            } else if (m == HttpMethod.PUT) {
+                this.method = Method.PUT;
+            } else if (m == HttpMethod.DELETE) {
+                this.method = Method.DELETE;
+            } else if (m == HttpMethod.PATCH) {
+                this.method = Method.PATCH;
+            } else if (m == HttpMethod.HEAD) {
+                this.method = Method.HEAD;
+            } else if (m == HttpMethod.OPTIONS) {
+                this.method = Method.OPTIONS;
+            } else {
+                this.method = Method.valueOf(m.name());
+            }
         }
         return this.method;
     }
