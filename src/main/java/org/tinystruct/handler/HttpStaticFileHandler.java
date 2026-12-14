@@ -19,8 +19,10 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
 import io.netty.handler.codec.http.*;
+import io.netty.handler.codec.http2.Http2StreamChannel;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.stream.ChunkedFile;
+import io.netty.util.AsciiString;
 import io.netty.util.CharsetUtil;
 import io.netty.util.internal.SystemPropertyUtil;
 import jakarta.activation.MimetypesFileTypeMap;
@@ -31,10 +33,16 @@ import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -44,49 +52,29 @@ import static io.netty.handler.codec.http.HttpVersion.HTTP_1_0;
 import static io.netty.handler.codec.http.HttpVersion.HTTP_1_1;
 
 /**
- * A simple handler that serves incoming HTTP requests to send their respective
- * HTTP responses.  It also implements {@code 'If-Modified-Since'} header to
- * take advantage of browser cache, as described in
- * <a href="https://tools.ietf.org/html/rfc2616#section-14.25">RFC 2616</a>.
- *
+ * Serves files from one or more static directories. It implements {@code If-Modified-Since}
+ * (<a href="https://tools.ietf.org/html/rfc2616#section-14.25">RFC 2616</a>), and serves the
+ * pre-compressed {@code .gz}/{@code .br} file next to the requested one when the client accepts
+ * that encoding.
  * <p>
- * Web browser caching works with HTTP headers as illustrated by the following
- * sample:
- * <ol>
- * <li>Request #1 returns the content of {@code /file1.txt}.</li>
- * <li>Contents of {@code /file1.txt} is cached by the browser.</li>
- * <li>Request #2 for {@code /file1.txt} does not return the contents of the
- *     file again. Rather, a 304 Not Modified is returned. This tells the
- *     browser to use the contents stored in its cache.</li>
- * <li>The server knows the file has not been modified because the
- *     {@code If-Modified-Since} date is the same as the file's last
- *     modified date.</li>
- * </ol>
- *
- * <pre>
- * Request #1 Headers
- * ===================
- * GET /file1.txt HTTP/1.1
- *
- * Response #1 Headers
- * ===================
- * HTTP/1.1 200 OK
- * Date:               Tue, 01 Mar 2011 22:44:26 GMT
- * Last-Modified:      Wed, 30 Jun 2010 21:36:48 GMT
- * Expires:            Tue, 01 Mar 2012 22:44:26 GMT
- * Cache-Control:      private, max-age=31536000
- *
- * Request #2 Headers
- * ===================
- * GET /file1.txt HTTP/1.1
- * If-Modified-Since:  Wed, 30 Jun 2010 21:36:48 GMT
- *
- * Response #2 Headers
- * ===================
- * HTTP/1.1 304 Not Modified
- * Date:               Tue, 01 Mar 2011 22:44:28 GMT
- *
- * </pre>
+ * Configuration ({@code application.properties}):
+ * <ul>
+ *   <li>{@code server.static.enabled} - {@code true} (default) or {@code false}</li>
+ *   <li>{@code server.static.dir} / {@code server.static.dirs} - directory or {@code ,}/{@code ;}
+ *       separated directories, relative to the working directory or absolute (default
+ *       {@code static}). The working directory itself and its parents are refused.</li>
+ *   <li>{@code server.static.prefix} - URL path the directories are mounted at, e.g. {@code /static}.
+ *       When set, only requests under it reach this handler and the prefix is stripped before the
+ *       file is looked up, so {@code /static/app.js} is {@code <dir>/app.js}; every other request
+ *       goes straight to the application without a file lookup. When unset (default) every GET is
+ *       looked up, at the directory root and under the directory's own name.</li>
+ *   <li>{@code server.static.precompressed} - encodings to look for, in order of preference
+ *       ({@code gzip}, {@code br}), comma separated; {@code none} disables it. Default
+ *       {@code gzip,br}. A twin is used only when the client accepts its encoding (a q-value of 0
+ *       refuses it) and it is a regular file, not a link. The response keeps the original file's
+ *       {@code Content-Type}.</li>
+ * </ul>
+ * Files are read from disk on every request, so a replaced file is served at once.
  */
 @ChannelHandler.Sharable
 public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
@@ -95,13 +83,35 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
     public static final String HTTP_DATE_GMT_TIMEZONE = "GMT";
     public static final int HTTP_CACHE_SECONDS = 60;
     public static final String DEFAULT_STATIC_DIR = "static";
+    public static final String DEFAULT_PRECOMPRESSED = "gzip,br";
     private static final Path WORK_DIR = Paths.get(SystemPropertyUtil.get("user.dir")).toAbsolutePath().normalize();
     private static final Logger logger = Logger.getLogger(HttpStaticFileHandler.class.getName());
+
+    /** Thread-safe HTTP-date formatter (RFC 9110 IMF-fixdate). */
+    private static final DateTimeFormatter HTTP_DATE =
+            DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).withZone(ZoneOffset.UTC);
+    /** One TLS record carries at most 16 KB of plaintext, so a chunk fills one record. */
+    private static final int TLS_CHUNK_SIZE = 16 * 1024;
+    private static final AsciiString ACCEPT_ENCODING_VALUE = AsciiString.cached("Accept-Encoding");
+
+    /** Loaded once: {@link MimetypesFileTypeMap#getContentType} is synchronized, so it is only asked once per extension. */
+    private static final MimetypesFileTypeMap MIME_TYPES = loadMimeTypes();
+    private static final ConcurrentHashMap<String, String> CONTENT_TYPES = new ConcurrentHashMap<>();
+    private static final int CONTENT_TYPE_CACHE_LIMIT = 512;
+
+    /** Date and Expires header values, rebuilt at most once per second. */
+    private static volatile DateHeaders dateHeaders = new DateHeaders(0);
 
     /**
      * The directories whose content may be served. Empty disables static serving.
      */
     private final List<Path> baseDirs;
+    /** {@link #baseDirs} with links resolved, computed once instead of per request. */
+    private final List<Path> baseRealDirs;
+    /** URL mount point without trailing slash (e.g. {@code /static}), or {@code null}. */
+    private final String urlPrefix;
+    private final String[] encodings;
+    private final String[] suffixes;
 
     public HttpStaticFileHandler() {
         this(DEFAULT_STATIC_DIR);
@@ -113,11 +123,53 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
      *                   configuration and credentials would become downloadable.
      */
     public HttpStaticFileHandler(String staticDirs) {
-        this.baseDirs = resolveBaseDirs(staticDirs);
+        this(resolveBaseDirs(staticDirs));
     }
 
     public HttpStaticFileHandler(List<Path> baseDirs) {
+        this(baseDirs, null, DEFAULT_PRECOMPRESSED);
+    }
+
+    /**
+     * @param baseDirs      directories to serve, as returned by {@link #resolveBaseDirs(String)}
+     * @param urlPrefix     URL mount point such as {@code /static}, or {@code null}/empty for none
+     * @param precompressed encodings to look for in order of preference ({@code gzip,br}), or
+     *                      {@code null}/{@code none} to serve only the files themselves
+     */
+    public HttpStaticFileHandler(List<Path> baseDirs, String urlPrefix, String precompressed) {
         this.baseDirs = baseDirs != null ? baseDirs : Collections.emptyList();
+        List<Path> real = new ArrayList<>(this.baseDirs.size());
+        for (Path dir : this.baseDirs) {
+            try {
+                real.add(dir.toRealPath());
+            } catch (IOException e) {
+                real.add(dir);
+            }
+        }
+        this.baseRealDirs = Collections.unmodifiableList(real);
+        this.urlPrefix = normalizePrefix(urlPrefix);
+
+        List<String> enc = new ArrayList<>(2);
+        List<String> suf = new ArrayList<>(2);
+        if (precompressed != null) {
+            for (String e : precompressed.split(",")) {
+                String name = e.trim().toLowerCase(Locale.ROOT);
+                if (("gzip".equals(name) || "br".equals(name)) && !enc.contains(name)) {
+                    enc.add(name);
+                    suf.add("gzip".equals(name) ? ".gz" : ".br");
+                }
+            }
+        }
+        this.encodings = enc.toArray(new String[0]);
+        this.suffixes = suf.toArray(new String[0]);
+    }
+
+    private static String normalizePrefix(String prefix) {
+        if (prefix == null) return null;
+        String p = prefix.trim();
+        while (p.endsWith("/")) p = p.substring(0, p.length() - 1);
+        if (p.isEmpty()) return null;
+        return p.startsWith("/") ? p : "/" + p;
     }
 
     public static List<Path> resolveBaseDirs(String staticDirs) {
@@ -131,7 +183,7 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
             if (WORK_DIR.startsWith(base)) {
                 if (!staticDirWarned) {
                     staticDirWarned = true;
-                    logger.warning("server.static.dir must be a sub-directory of the working directory; static file serving is disabled for: " + dir);
+                    logger.warning("server.static.dir must not be the working directory or one of its parents; static file serving is disabled for: " + dir);
                 }
                 continue;
             }
@@ -148,7 +200,7 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
      * Resolves a decoded request path to a regular file inside one of {@link #baseDirs}, or returns {@code null}.
      */
     private Path sanitizeUri(String decoded) {
-        if (baseDirs == null || baseDirs.isEmpty() || decoded == null || decoded.isEmpty() || decoded.charAt(0) != '/' || decoded.length() > 2048) {
+        if (baseDirs.isEmpty() || decoded == null || decoded.isEmpty() || decoded.charAt(0) != '/' || decoded.length() > 2048) {
             return null;
         }
 
@@ -158,8 +210,12 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
             return null;
         }
 
-        for (Path baseDir : baseDirs) {
-            for (int r = 0; r < 2; r++) {
+        // With a mount point the path is relative to the directory only; without one the directory
+        // is also reachable under its own name (WORK_DIR root), as before.
+        int roots = this.urlPrefix != null ? 1 : 2;
+        for (int d = 0; d < baseDirs.size(); d++) {
+            Path baseDir = baseDirs.get(d);
+            for (int r = 0; r < roots; r++) {
                 Path root = (r == 0) ? baseDir : WORK_DIR;
                 Path requested;
                 try {
@@ -187,7 +243,7 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
 
                 // Resolve symlinks so a link inside the directory cannot point outside of it.
                 try {
-                    if (Files.isRegularFile(requested) && requested.toRealPath().startsWith(baseDir.toRealPath())) {
+                    if (Files.isRegularFile(requested) && requested.toRealPath().startsWith(baseRealDirs.get(d))) {
                         return requested;
                     }
                 } catch (IOException ignored) {
@@ -238,71 +294,155 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
         return false;
     }
 
+    /** Date and Expires values for one second. */
+    private static final class DateHeaders {
+        final long second;
+        final String date;
+        final String expires;
+
+        DateHeaders(long second) {
+            this.second = second;
+            this.date = HTTP_DATE.format(Instant.ofEpochSecond(second));
+            this.expires = HTTP_DATE.format(Instant.ofEpochSecond(second + HTTP_CACHE_SECONDS));
+        }
+    }
+
+    private static DateHeaders currentDateHeaders() {
+        long now = System.currentTimeMillis() / 1000;
+        DateHeaders h = dateHeaders;
+        if (h.second != now) {
+            h = new DateHeaders(now);
+            dateHeaders = h;
+        }
+        return h;
+    }
+
     /**
      * Sets the Date header for the HTTP response
      *
      * @param response HTTP response
      */
     private static void setDateHeader(FullHttpResponse response) {
-        SimpleDateFormat dateFormatter = new SimpleDateFormat(HTTP_DATE_FORMAT, Locale.US);
-        dateFormatter.setTimeZone(TimeZone.getTimeZone(HTTP_DATE_GMT_TIMEZONE));
-
-        Calendar time = new GregorianCalendar();
-        response.headers().set(HttpHeaderNames.DATE, dateFormatter.format(time.getTime()));
+        response.headers().set(HttpHeaderNames.DATE, currentDateHeaders().date);
     }
 
     /**
      * Sets the Date and Cache headers for the HTTP Response
      *
      * @param response    HTTP response
-     * @param fileToCache file to extract content type
+     * @param fileToCache file whose modification time is sent
      */
     private static void setDateAndCacheHeaders(HttpResponse response, File fileToCache) {
-        SimpleDateFormat dateFormatter = new SimpleDateFormat(HTTP_DATE_FORMAT, Locale.US);
-        dateFormatter.setTimeZone(TimeZone.getTimeZone(HTTP_DATE_GMT_TIMEZONE));
+        DateHeaders h = currentDateHeaders();
+        HttpHeaders headers = response.headers();
+        headers.set(HttpHeaderNames.DATE, h.date);
+        headers.set(HttpHeaderNames.EXPIRES, h.expires);
+        headers.set(HttpHeaderNames.CACHE_CONTROL, "private, max-age=" + HTTP_CACHE_SECONDS);
+        headers.set(HttpHeaderNames.LAST_MODIFIED, HTTP_DATE.format(Instant.ofEpochMilli(fileToCache.lastModified())));
+    }
 
-        // Date header
-        Calendar time = new GregorianCalendar();
-        response.headers().set(HttpHeaderNames.DATE, dateFormatter.format(time.getTime()));
-
-        // Add cache headers
-        time.add(Calendar.SECOND, HTTP_CACHE_SECONDS);
-        response.headers().set(HttpHeaderNames.EXPIRES, dateFormatter.format(time.getTime()));
-        response.headers().set(HttpHeaderNames.CACHE_CONTROL, "private, max-age=" + HTTP_CACHE_SECONDS);
-        response.headers().set(
-                HttpHeaderNames.LAST_MODIFIED, dateFormatter.format(new Date(fileToCache.lastModified())));
+    private static MimetypesFileTypeMap loadMimeTypes() {
+        try (InputStream in = HttpStaticFileHandler.class.getResourceAsStream("/META-INF/mime.types")) {
+            return in != null ? new MimetypesFileTypeMap(in) : new MimetypesFileTypeMap();
+        } catch (Exception e) {
+            return new MimetypesFileTypeMap();
+        }
     }
 
     /**
-     * Sets the content type header for the HTTP Response
-     *
-     * @param response HTTP response
-     * @param file     file to extract content type
+     * Content type for a file name, looked up once per extension and cached.
      */
-    private static void setContentTypeHeader(HttpResponse response, File file) {
+    static String contentTypeOf(String fileName) {
+        int dot = fileName.lastIndexOf('.');
+        String ext = dot >= 0 ? fileName.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+        String cached = CONTENT_TYPES.get(ext);
+        if (cached != null) {
+            return cached;
+        }
+        String type = lookupContentType(fileName);
+        if (CONTENT_TYPES.size() < CONTENT_TYPE_CACHE_LIMIT) {
+            CONTENT_TYPES.putIfAbsent(ext, type);
+        }
+        return type;
+    }
+
+    private static String lookupContentType(String fileName) {
         String contentType = null;
         try {
-            MimetypesFileTypeMap mimeTypesMap = new MimetypesFileTypeMap(HttpStaticFileHandler.class.getResourceAsStream("/META-INF/mime.types"));
-            contentType = mimeTypesMap.getContentType(file);
+            contentType = MIME_TYPES.getContentType(fileName);
         } catch (Exception e) {
-            // Log or handle the exception appropriately
+            // fall through to the platform lookup
         }
 
         if (contentType == null || contentType.equalsIgnoreCase("application/octet-stream")) {
             try {
-                // Fix the issue as if the name include two dots, the content type will be retrieved incorrectly.
-                String name = file.getName().substring(0, file.getName().indexOf(".")) + file.getName().substring(file.getName().lastIndexOf("."));
+                // A name with two dots would otherwise be probed by its first extension.
+                int first = fileName.indexOf('.');
+                String name = first >= 0
+                        ? fileName.substring(0, first) + fileName.substring(fileName.lastIndexOf('.'))
+                        : fileName;
                 contentType = Files.probeContentType(Path.of(name));
-            } catch (IOException e) {
-                // Log or handle the exception appropriately
+            } catch (IOException | InvalidPathException e) {
+                // fall back to octet-stream
             }
         }
 
-        if (contentType == null) {
-            contentType = "application/octet-stream";
-        }
+        return contentType != null ? contentType : "application/octet-stream";
+    }
 
-        response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+    /**
+     * Whether {@code ae} (an {@code Accept-Encoding} value) accepts {@code coding} or {@code *}
+     * with a q-value above 0 (RFC 9110 section 12.5.3): {@code gzip;q=0} refuses gzip, and an
+     * explicit entry wins over {@code *}. One index scan, no allocation: it runs per request.
+     */
+    static boolean acceptsEncoding(String ae, String coding) {
+        int len = ae.length();
+        int clen = coding.length();
+        boolean wildcard = false;
+        int i = 0;
+        while (i < len) {
+            while (i < len && (ae.charAt(i) == ' ' || ae.charAt(i) == '\t' || ae.charAt(i) == ',')) i++;
+            int tokStart = i;
+            while (i < len && ae.charAt(i) != ',' && ae.charAt(i) != ';'
+                    && ae.charAt(i) != ' ' && ae.charAt(i) != '\t') i++;
+            int tokEnd = i;
+            boolean zero = false;
+            // parameters up to the next ',': only q matters
+            while (i < len && ae.charAt(i) != ',') {
+                char c = ae.charAt(i);
+                if ((c == 'q' || c == 'Q') && i > 0 && (ae.charAt(i - 1) == ';' || ae.charAt(i - 1) == ' ')) {
+                    int j = i + 1;
+                    while (j < len && ae.charAt(j) == ' ') j++;
+                    if (j < len && ae.charAt(j) == '=') {
+                        j++;
+                        while (j < len && ae.charAt(j) == ' ') j++;
+                        zero = isZeroQ(ae, j, len);
+                    }
+                }
+                i++;
+            }
+            int tlen = tokEnd - tokStart;
+            if (tlen == clen && ae.regionMatches(true, tokStart, coding, 0, clen)) {
+                return !zero;
+            }
+            if (tlen == 1 && ae.charAt(tokStart) == '*') {
+                wildcard = !zero;
+            }
+        }
+        return wildcard;
+    }
+
+    /** Whether the q-value starting at {@code j} is 0 ({@code 0}, {@code 0.}, {@code 0.000}). */
+    private static boolean isZeroQ(String s, int j, int len) {
+        if (j >= len || s.charAt(j) != '0') {
+            return false;
+        }
+        j++;
+        if (j < len && s.charAt(j) == '.') {
+            j++;
+            while (j < len && s.charAt(j) == '0') j++;
+        }
+        return j >= len || s.charAt(j) == ',' || s.charAt(j) == ';' || s.charAt(j) == ' ' || s.charAt(j) == '\t';
     }
 
     @Override
@@ -321,7 +461,7 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
 
         // Fast-path plain URIs without query strings or percent-encoding to avoid allocating QueryStringDecoder.
         final String rawUri = request.uri();
-        final String uriPath;
+        String uriPath;
         if (rawUri != null && rawUri.indexOf('?') < 0 && rawUri.indexOf('%') < 0) {
             uriPath = rawUri;
         } else {
@@ -341,7 +481,7 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
         }
 
         if ("/favicon.ico".equals(uriPath)) {
-            final Path faviconPath = sanitizeUri(uriPath);
+            final Path faviconPath = this.urlPrefix == null ? sanitizeUri(uriPath) : null;
             if (faviconPath != null && Files.isRegularFile(faviconPath)) {
                 // fall through to serve static favicon
             } else {
@@ -368,17 +508,29 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
             }
         }
 
+        // With a mount point, anything outside it is the application's: no file lookup at all.
+        String lookupPath = uriPath;
+        if (this.urlPrefix != null && !"/favicon.ico".equals(uriPath)) {
+            int plen = this.urlPrefix.length();
+            if (!uriPath.startsWith(this.urlPrefix) || uriPath.length() <= plen + 1 || uriPath.charAt(plen) != '/') {
+                request.retain();
+                ctx.fireChannelRead(request);
+                return;
+            }
+            lookupPath = uriPath.substring(plen);
+        }
+
         // Reject path traversal, illegal characters, and hidden files with 403 Forbidden
-        if (isForbiddenPath(uriPath)) {
+        if (isForbiddenPath(lookupPath)) {
             logger.warning("Rejected forbidden file access attempt: " + uriPath);
             sendError(ctx, request, HttpResponseStatus.FORBIDDEN);
             return;
         }
 
-        final Path path = sanitizeUri(uriPath);
-        if (path == null || !Files.isRegularFile(path)) {
+        final Path path = sanitizeUri(lookupPath);
+        if (path == null) {
             // Forbid any direct download of files that exist in the project root directory
-            if (isProjectRootFile(uriPath)) {
+            if (this.urlPrefix == null && isProjectRootFile(uriPath)) {
                 logger.warning("Rejected attempt to download project root file: " + uriPath);
                 sendError(ctx, request, HttpResponseStatus.FORBIDDEN);
                 return;
@@ -389,36 +541,68 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
             return;
         }
 
+        // Pre-compressed twin, in the configured order, when the client accepts its encoding.
         File file = path.toFile();
+        String contentEncoding = null;
+        if (this.encodings.length > 0) {
+            String ae = request.headers().get(HttpHeaderNames.ACCEPT_ENCODING);
+            if (ae != null && !ae.isEmpty()) {
+                String fileName = path.getFileName().toString();
+                for (int i = 0; i < this.encodings.length; i++) {
+                    if (!acceptsEncoding(ae, this.encodings[i])) continue;
+                    Path twin = path.resolveSibling(fileName + this.suffixes[i]);
+                    // Not following links: the requested file's real path was checked, its twin's is not.
+                    if (Files.isRegularFile(twin, LinkOption.NOFOLLOW_LINKS)) {
+                        file = twin.toFile();
+                        contentEncoding = this.encodings[i];
+                        break;
+                    }
+                }
+            }
+        }
 
         // Cache Validation
         String ifModifiedSince = request.headers().get(HttpHeaderNames.IF_MODIFIED_SINCE);
         if (ifModifiedSince != null && !ifModifiedSince.isEmpty()) {
-            SimpleDateFormat dateFormatter = new SimpleDateFormat(HTTP_DATE_FORMAT, Locale.US);
-            Date ifModifiedSinceDate = dateFormatter.parse(ifModifiedSince);
-
-            // Only compare up to the second because the datetime format we send to the client
-            // does not have milliseconds
-            long ifModifiedSinceDateSeconds = ifModifiedSinceDate.getTime() / 1000;
-            long fileLastModifiedSeconds = file.lastModified() / 1000;
-            if (ifModifiedSinceDateSeconds == fileLastModifiedSeconds) {
-                this.sendNotModified(ctx, request);
-                return;
+            try {
+                long ifModifiedSinceSeconds = ZonedDateTime.parse(ifModifiedSince, HTTP_DATE).toEpochSecond();
+                // Only compare up to the second because the datetime format we send to the client
+                // does not have milliseconds
+                if (ifModifiedSinceSeconds == file.lastModified() / 1000) {
+                    this.sendNotModified(ctx, request);
+                    return;
+                }
+            } catch (DateTimeParseException ignored) {
+                // not a date we sent: serve the file
             }
         }
 
         // Decide whether to close the connection or not.
         final boolean keepAlive = HttpUtil.isKeepAlive(request);
 
-        // Write the content.
-        ChannelFuture sendFileFuture;
+        // Write the content. The file is not closed here: the transfer is asynchronous, and the
+        // DefaultFileRegion (on release) or ChunkedFile (when the last chunk is read) closes it.
+        RandomAccessFile raf;
+        try {
+            raf = new RandomAccessFile(file, "r");
+        } catch (FileNotFoundException ignore) {
+            this.sendError(ctx, request, NOT_FOUND);
+            return;
+        }
         ChannelFuture lastContentFuture;
-        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+        try {
             long fileLength = raf.length();
 
             HttpResponse response = new DefaultHttpResponse(HTTP_1_1, OK);
             HttpUtil.setContentLength(response, fileLength);
-            setContentTypeHeader(response, file);
+            response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentTypeOf(path.getFileName().toString()));
+            if (contentEncoding != null) {
+                response.headers().set(HttpHeaderNames.CONTENT_ENCODING, contentEncoding);
+            }
+            if (this.encodings.length > 0) {
+                // The body depends on Accept-Encoding whenever twins may be served.
+                response.headers().set(HttpHeaderNames.VARY, ACCEPT_ENCODING_VALUE);
+            }
             setDateAndCacheHeaders(response, file);
 
             if (!keepAlive) {
@@ -430,38 +614,25 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
             // Write the initial line and the header.
             ctx.write(response);
 
-            if (ctx.pipeline().get(SslHandler.class) == null) {
-                sendFileFuture =
-                        ctx.write(new DefaultFileRegion(raf.getChannel(), 0, fileLength), ctx.newProgressivePromise());
+            // A FileRegion needs the raw socket: not under TLS, and not on an HTTP/2 stream, whose
+            // pipeline has no SslHandler (that sits on the parent connection) but encodes frames.
+            if (ctx.pipeline().get(SslHandler.class) == null && !(ctx.channel() instanceof Http2StreamChannel)) {
+                ctx.write(new DefaultFileRegion(raf.getChannel(), 0, fileLength));
                 // Write the end marker.
                 lastContentFuture = ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT);
             } else {
-                sendFileFuture =
-                        ctx.writeAndFlush(new HttpChunkedInput(new ChunkedFile(raf, 0, fileLength, 8192)),
-                                ctx.newProgressivePromise());
-                // HttpChunkedInput will write the end marker (LastHttpContent) for us.
-                lastContentFuture = sendFileFuture;
+                // HttpChunkedInput writes the end marker (LastHttpContent) for us.
+                lastContentFuture = ctx.writeAndFlush(
+                        new HttpChunkedInput(new ChunkedFile(raf, 0, fileLength, TLS_CHUNK_SIZE)));
             }
-        } catch (FileNotFoundException ignore) {
-            this.sendError(ctx, request, NOT_FOUND);
-            return;
+        } catch (IOException | RuntimeException e) {
+            // Failed before the file was handed to Netty.
+            try {
+                raf.close();
+            } catch (IOException ignored) {
+            }
+            throw e;
         }
-
-        sendFileFuture.addListener(new ChannelProgressiveFutureListener() {
-            @Override
-            public void operationProgressed(ChannelProgressiveFuture future, long progress, long total) {
-                if (total < 0) { // total unknown
-                    System.err.println(future.channel() + " Transfer progress: " + progress);
-                } else {
-                    System.err.println(future.channel() + " Transfer progress: " + progress + " / " + total);
-                }
-            }
-
-            @Override
-            public void operationComplete(ChannelProgressiveFuture future) {
-                System.err.println(future.channel() + " Transfer complete.");
-            }
-        });
 
         // Decide whether to close the connection or not.
         if (!keepAlive) {
