@@ -1,5 +1,6 @@
 package org.tinystruct.http;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.DefaultHttpContent;
@@ -9,6 +10,8 @@ import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.util.concurrent.EventExecutor;
 import org.tinystruct.ApplicationException;
+
+import java.nio.ByteBuffer;
 
 public class ResponseBuilder extends ResponseWrapper<FullHttpResponse, FullHttpResponse> {
     private ResponseStatus status;
@@ -129,6 +132,24 @@ public class ResponseBuilder extends ResponseWrapper<FullHttpResponse, FullHttpR
     public void writeAndFlush(byte[] bytes) throws ApplicationException {
         // Netty: Write as a new chunk and flush immediately for SSE
         ctx.writeAndFlush(new DefaultHttpContent(Unpooled.wrappedBuffer(bytes)));
+    }
+
+    /**
+     * Write and flush the remaining bytes from the given {@link ByteBuffer} immediately
+     * using Netty's zero-copy {@link Unpooled#wrappedBuffer(ByteBuffer)}.
+     *
+     * <p>For direct {@link ByteBuffer}s, Netty writes native memory directly to the channel
+     * without copying into a heap {@code byte[]}. The buffer's position is advanced to its limit.</p>
+     */
+    @Override
+    public void writeAndFlush(ByteBuffer buffer) throws ApplicationException {
+        if (buffer == null || !buffer.hasRemaining()) {
+            ctx.writeAndFlush(new DefaultHttpContent(Unpooled.EMPTY_BUFFER));
+            return;
+        }
+        ByteBuf wrapped = Unpooled.wrappedBuffer(buffer);
+        buffer.position(buffer.limit());
+        ctx.writeAndFlush(new DefaultHttpContent(wrapped));
     }
 
     @Override

@@ -40,6 +40,7 @@ import org.tinystruct.system.annotation.Action;
 import org.tinystruct.system.annotation.Action.Mode;
 
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -801,7 +802,11 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         ByteBuf resp;
         ByteBufAllocator alloc = ctx.alloc();
         try {
-            if (message instanceof byte[]) {
+            if (message instanceof ByteBuffer) {
+                ByteBuffer buf = (ByteBuffer) message;
+                resp = buf.hasRemaining() ? Unpooled.wrappedBuffer(buf) : Unpooled.EMPTY_BUFFER;
+                buf.position(buf.limit());
+            } else if (message instanceof byte[]) {
                 byte[] bytes = (byte[]) message;
                 resp = alloc != null ? alloc.ioBuffer(bytes.length).writeBytes(bytes) : copiedBuffer(bytes);
             } else {
