@@ -26,7 +26,7 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream>
     private final SessionManager manager = SessionManager.getInstance();
     private Headers headers;
     private final Cookie[] cookies;
-    private HashMap<String, List<String>> params;
+    private Map<String, List<String>> params;
     /** Tracks whether any parsed parameter name starts with {@code "--"} (CLI-style flags). */
     private boolean hasCliFlagParams;
     private final boolean secure;
@@ -182,8 +182,11 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream>
             } else {
                 this.path = this.uri.substring(0, pathEnd);
                 Map<String, List<String>> uriParams = parseSimpleQuery(this.uri, pathEnd);
-                for (Map.Entry<String, List<String>> element : uriParams.entrySet()) {
-                    this.setParameter(element.getKey(), element.getValue());
+                // The parser owns its map. Reuse it unless form parameters need merging.
+                if (this.params == null) {
+                    this.params = uriParams;
+                } else {
+                    this.params.putAll(uriParams);
                 }
                 if (!this.path.isEmpty()) {
                     // The route comes from the URI only, never from a form field named q.
@@ -234,14 +237,13 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream>
      * needs decoding. It follows {@link QueryStringDecoder}'s rules exactly ({@code '&'} and
      * {@code ';'} separate parameters, {@code '#'} ends the query, a repeated name collects its
      * values in order, at most {@value #MAX_QUERY_PARAMS} parameters), without the decoder's
-     * allocations. The caller stores the result with {@link #setParameter}, so URI values replace
-     * form values of the same name, as on the decoder path.
+     * allocations. URI values replace form values of the same name, as on the decoder path.
      *
      * @param uri  full request URI
      * @param from index of the {@code '?'} or {@code '#'} that ends the path
-     * @return the parameters in URI order
+     * @return the URI parameters, with values in encounter order
      */
-    private static Map<String, List<String>> parseSimpleQuery(String uri, int from) {
+    private Map<String, List<String>> parseSimpleQuery(String uri, int from) {
         int len = uri.length();
         if (from >= len) {
             return Collections.emptyMap();
@@ -249,7 +251,7 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream>
         if (uri.charAt(from) == '?') {
             from++;
         }
-        Map<String, List<String>> out = new LinkedHashMap<>();
+        Map<String, List<String>> out = new HashMap<>(4);
         int limit = MAX_QUERY_PARAMS;
         int nameStart = from;
         int valueStart = -1;
@@ -281,8 +283,8 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream>
         return out;
     }
 
-    private static boolean addSimpleParam(String s, int nameStart, int valueStart, int valueEnd,
-                                          Map<String, List<String>> out) {
+    private boolean addSimpleParam(String s, int nameStart, int valueStart, int valueEnd,
+                                   Map<String, List<String>> out) {
         if (nameStart >= valueEnd) {
             return false;
         }
@@ -293,6 +295,9 @@ public class RequestBuilder extends RequestWrapper<FullHttpRequest, InputStream>
         String value = valueStart < valueEnd ? s.substring(valueStart, valueEnd) : "";
         List<String> values = out.get(name);
         if (values == null) {
+            if (name.startsWith("--")) {
+                this.hasCliFlagParams = true;
+            }
             values = new ArrayList<>(1);
             out.put(name, values);
         }
