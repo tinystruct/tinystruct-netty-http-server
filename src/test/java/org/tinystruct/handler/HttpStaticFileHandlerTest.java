@@ -46,12 +46,14 @@ class HttpStaticFileHandlerTest {
     }
 
     private Result get(HttpStaticFileHandler handler, String uri, String acceptEncoding) throws Exception {
-        EmbeddedChannel channel = new EmbeddedChannel(new ChunkedWriteHandler(), handler);
+        EmbeddedChannel channel = new EmbeddedChannel(handler);
         FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, uri);
         if (acceptEncoding != null) {
             request.headers().set(HttpHeaderNames.ACCEPT_ENCODING, acceptEncoding);
         }
         channel.writeInbound(request);
+        assertNull(channel.pipeline().get(ChunkedWriteHandler.class),
+                "Plaintext HTTP/1.1 should not attach ChunkedWriteHandler");
 
         Result result = new Result();
         Object inbound = channel.readInbound();

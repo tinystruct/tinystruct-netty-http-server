@@ -2,14 +2,19 @@ package org.tinystruct.system;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.*;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.http2.*;
+import io.netty.handler.logging.LogLevel;
+import io.netty.handler.stream.ChunkedWriteHandler;
 import io.netty.util.CharsetUtil;
 import org.junit.jupiter.api.*;
 import org.tinystruct.ApplicationContext;
+import org.tinystruct.handler.HttpRequestHandler;
+import org.tinystruct.handler.HttpStaticFileHandler;
 import org.tinystruct.http.Request;
 import org.tinystruct.http.Response;
 
@@ -194,6 +199,31 @@ public class NettyHttpServerHttp2Test {
     }
 
     @Test
+    void staticThenDynamicOverTlsHttp11() throws Exception {
+        // One client, so the JDK pools the keep-alive connection: the second static request and the
+        // dynamic one go through the ChunkedWriteHandler the first static request attached.
+        HttpClient client = tlsClient(HttpClient.Version.HTTP_1_1);
+        for (int i = 0; i < 2; i++) {
+            HttpResponse<byte[]> plain = client.send(get("https://localhost:" + H2_PORT + "/h2-test.css"),
+                    HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(HttpClient.Version.HTTP_1_1, plain.version());
+            assertEquals(200, plain.statusCode());
+            assertEquals("text/css", plain.headers().firstValue("content-type").orElse(""));
+            assertArrayEquals(css, plain.body());
+        }
+
+        HttpResponse<String> sum = client.send(get("https://localhost:" + H2_PORT + "/sum?a=20&b=22"),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(HttpClient.Version.HTTP_1_1, sum.version());
+        assertEquals(200, sum.statusCode());
+        assertEquals("42", sum.body());
+
+        HttpResponse<byte[]> again = client.send(get("https://localhost:" + H2_PORT + "/h2-test.css"),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertArrayEquals(css, again.body());
+    }
+
+    @Test
     void h2cPortUpgradesHttp11ClientsThatAskForIt() throws Exception {
         HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build();
         HttpResponse<String> first = client.send(get("http://localhost:" + H2C_PORT + "/sum?a=2&b=3"),
@@ -259,6 +289,25 @@ public class NettyHttpServerHttp2Test {
         } finally {
             group.shutdownGracefully().sync();
         }
+    }
+
+    @Test
+    void pipelinesDoNotAttachChunkedWriteHandlerUpfront() {
+        NettyHttpServer.Pipelines pipelines = new NettyHttpServer.Pipelines(
+                false, LogLevel.INFO, 1024 * 1024, null, new HttpStaticFileHandler(List.of(staticDir)), 256);
+        HttpRequestHandler requestHandler = new HttpRequestHandler(new Settings(), null, false);
+
+        EmbeddedChannel http1 = new EmbeddedChannel();
+        pipelines.http1(http1, null, requestHandler);
+        assertNull(http1.pipeline().get(ChunkedWriteHandler.class));
+        assertNotNull(http1.pipeline().get(HttpStaticFileHandler.class));
+        http1.finishAndReleaseAll();
+
+        EmbeddedChannel h2c = new EmbeddedChannel();
+        pipelines.h2c(h2c, requestHandler);
+        assertNull(h2c.pipeline().get(ChunkedWriteHandler.class));
+        assertNotNull(h2c.pipeline().get(HttpStaticFileHandler.class));
+        h2c.finishAndReleaseAll();
     }
 
     @Test

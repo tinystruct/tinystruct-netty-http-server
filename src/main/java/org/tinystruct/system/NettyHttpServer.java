@@ -47,7 +47,6 @@ import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslProvider;
 import io.netty.util.AsciiString;
-import io.netty.handler.stream.ChunkedWriteHandler;
 import io.netty.pkitesting.CertificateBuilder;
 import io.netty.pkitesting.X509Bundle;
 import org.tinystruct.AbstractApplication;
@@ -559,14 +558,13 @@ public class NettyHttpServer extends AbstractApplication implements Bootstrap {
 
         /** Everything after the HTTP/1.x codec, new instances where a handler holds per-channel state. */
         private List<ChannelHandler> httpHandlers(HttpRequestHandler requestHandler) {
-            List<ChannelHandler> handlers = new java.util.ArrayList<>(5);
+            List<ChannelHandler> handlers = new java.util.ArrayList<>(4);
             if (compression != null) {
                 // Stateful, so one per channel: it pairs each response with its request's Accept-Encoding.
                 handlers.add(compression.get());
             }
             handlers.add(new HttpObjectAggregator(maxContentLength));
             if (staticHandler != null) {
-                handlers.add(new ChunkedWriteHandler());
                 handlers.add(staticHandler);
             }
             handlers.add(requestHandler);

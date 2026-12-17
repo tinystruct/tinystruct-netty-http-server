@@ -22,6 +22,7 @@ import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.http2.Http2StreamChannel;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.stream.ChunkedFile;
+import io.netty.handler.stream.ChunkedWriteHandler;
 import io.netty.util.AsciiString;
 import io.netty.util.CharsetUtil;
 import io.netty.util.internal.SystemPropertyUtil;
@@ -611,12 +612,23 @@ public class HttpStaticFileHandler extends SimpleChannelInboundHandler<FullHttpR
                 response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
             }
 
+            // A FileRegion needs the raw socket: not under TLS, and not on an HTTP/2 stream, whose
+            // pipeline has no SslHandler (that sits on the parent connection) but encodes frames.
+            // The instanceof check comes first so HTTP/2 streams skip the pipeline scan.
+            final boolean useFileRegion = !(ctx.channel() instanceof Http2StreamChannel)
+                    && ctx.pipeline().get(SslHandler.class) == null;
+            if (!useFileRegion && ctx.pipeline().get(ChunkedWriteHandler.class) == null) {
+                // Attach lazily: plaintext HTTP/1.1 never gets it, and a TLS/HTTP/2 channel only
+                // routes outbound responses through its PendingWrite queue once it has served a
+                // static file. It then stays for the channel's lifetime, since a chunked transfer
+                // may still be in flight when the next response is written.
+                ctx.pipeline().addBefore(ctx.name(), null, new ChunkedWriteHandler());
+            }
+
             // Write the initial line and the header.
             ctx.write(response);
 
-            // A FileRegion needs the raw socket: not under TLS, and not on an HTTP/2 stream, whose
-            // pipeline has no SslHandler (that sits on the parent connection) but encodes frames.
-            if (ctx.pipeline().get(SslHandler.class) == null && !(ctx.channel() instanceof Http2StreamChannel)) {
+            if (useFileRegion) {
                 ctx.write(new DefaultFileRegion(raf.getChannel(), 0, fileLength));
                 // Write the end marker.
                 lastContentFuture = ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT);

@@ -24,7 +24,7 @@ Artifacts:
         <dependency>
             <groupId>org.tinystruct</groupId>
             <artifactId>tinystruct-netty-http-server</artifactId>
-            <version>1.1.19</version>
+            <version>1.1.20</version>
         </dependency>
 ```
 
