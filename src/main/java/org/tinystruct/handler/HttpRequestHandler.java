@@ -855,7 +855,10 @@ public class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequ
         }
 
         if (!outHeaders.contains(HttpHeaderNames.CONTENT_TYPE)) {
-            outHeaders.set(HttpHeaderNames.CONTENT_TYPE, CONTENT_TYPE_HTML_UTF8);
+            outHeaders.set(HttpHeaderNames.CONTENT_TYPE,
+                    (message instanceof byte[] || message instanceof ByteBuffer)
+                            ? HttpHeaderValues.APPLICATION_OCTET_STREAM
+                            : CONTENT_TYPE_HTML_UTF8);
         }
 
         switch (response.status()) {
